@@ -21,9 +21,9 @@ kind: ClusterRole
 metadata:
   name: cpvpa
 rules:
-  # Cluster-size signal (list, watch). get: the InPlaceOrRecreate fallback
-  # reads a node's allocatable when it declines to recreate a DaemonSet pod
-  # that cannot fit its node, to explain why in the log.
+  # Cluster-size signal (list, watch). get: before the InPlaceOrRecreate
+  # fallback recreates a DaemonSet pod, it checks that the replacement fits
+  # the node's allocatable.
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
@@ -59,9 +59,10 @@ kind: ClusterRole
 metadata:
   name: cpvpa-inplace
 rules:
-  # List pods owned by the target. cpvpa already knows the namespace, but
-  # the role is cluster-scoped because cpvpa may be told to target
-  # workloads in other namespaces via --namespace.
+  # List pods owned by the target. The role is cluster-scoped: cpvpa may be
+  # told to target workloads in other namespaces via --namespace, and before
+  # recreating a DaemonSet pod the fallback lists all pods on its node to
+  # check that the replacement fits.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]

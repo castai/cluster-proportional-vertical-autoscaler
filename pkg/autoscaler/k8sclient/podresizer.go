@@ -160,6 +160,10 @@ type resizeTarget interface {
 type targetTraits struct {
 	nodeBound    bool // pods are recreated on the same node
 	recreatesNew bool // a deleted pod comes back from the current template
+	// someDoNotFit: a node-bound target has a pod the kubelet reported as
+	// Deferred/Infeasible. A rollout would replace that pod too, with a
+	// replacement that can't fit its node, so it must not be triggered.
+	someDoNotFit bool
 }
 
 // podResizer orchestrates in-place pod resizing and recreation fallback.
@@ -222,6 +226,14 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 		traits.recreatesNew, err = target.RecreatesAtNewSize(ctx)
 		if err != nil {
 			return result, fmt.Errorf("recreate check: %w", err)
+		}
+		if traits.nodeBound {
+			for i := range pods {
+				if st := classifyResize(&pods[i]); (st == resizeStatusDeferred || st == resizeStatusInfeasible) && !hasActuationError(&pods[i]) {
+					traits.someDoNotFit = true
+					break
+				}
+			}
 		}
 	}
 	desiredKey := resourcesKey(desired)
@@ -754,6 +766,94 @@ func precheckResize(pod *v1.Pod, desired map[string]v1.ResourceRequirements) (re
 	return "", false
 }
 
+// replacementFits applies the scheduler's resource fit check (cpu and
+// memory) to a replacement for pod at the desired size on pod's node: the
+// node's allocatable minus the requests of the other non-terminal pods
+// there must cover the replacement's requests. A negative answer is
+// remembered for one grace period per desired value, so a pod skipped every
+// poll costs no API calls.
+func (r *podResizer) replacementFits(ctx context.Context, pod *v1.Pod, desired map[string]v1.ResourceRequirements, now time.Time) (bool, string, error) {
+	key := resourcesKey(desired)
+	if detail, ok := r.tracker.cachedNoFit(pod.UID, key, now, r.fallbackConfig.GracePeriod); ok {
+		return false, detail, nil
+	}
+	node, err := r.clientset.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+	if err != nil {
+		return false, "", err
+	}
+	others, err := r.clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+		FieldSelector: "spec.nodeName=" + pod.Spec.NodeName + ",status.phase!=Succeeded,status.phase!=Failed",
+	})
+	if err != nil {
+		return false, "", err
+	}
+	used := v1.ResourceList{}
+	for i := range others.Items {
+		if others.Items[i].UID != pod.UID {
+			addResourceList(used, podRequests(&others.Items[i].Spec, others.Items[i].Spec.Containers))
+		}
+	}
+	need := podRequests(&pod.Spec, mergedContainers(pod, desired))
+	for _, res := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+		alloc, ok := node.Status.Allocatable[res]
+		if !ok {
+			continue
+		}
+		total := used[res].DeepCopy()
+		total.Add(need[res])
+		if total.Cmp(alloc) > 0 {
+			free := alloc.DeepCopy()
+			free.Sub(used[res])
+			n := need[res]
+			detail := fmt.Sprintf("the replacement would not fit node %q: it requests %s=%s, %s is free (allocatable %s)",
+				pod.Spec.NodeName, res, n.String(), free.String(), alloc.String())
+			r.tracker.setNoFit(pod.UID, key, now, detail)
+			return false, detail, nil
+		}
+	}
+	return true, "", nil
+}
+
+// podRequests returns a pod's effective cpu/memory requests as the
+// scheduler counts them, with containers in place of spec.Containers:
+// app containers plus sidecars (restartable init containers), or the
+// largest regular init container (plus the sidecars started before it) if
+// that is more, plus the pod overhead.
+func podRequests(spec *v1.PodSpec, containers []v1.Container) v1.ResourceList {
+	out := v1.ResourceList{}
+	for i := range containers {
+		addResourceList(out, containers[i].Resources.Requests)
+	}
+	sidecars := v1.ResourceList{}
+	for i := range spec.InitContainers {
+		c := &spec.InitContainers[i]
+		if c.RestartPolicy != nil && *c.RestartPolicy == v1.ContainerRestartPolicyAlways {
+			addResourceList(out, c.Resources.Requests)
+			addResourceList(sidecars, c.Resources.Requests)
+			continue
+		}
+		peak := sidecars.DeepCopy()
+		addResourceList(peak, c.Resources.Requests)
+		for _, res := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+			if p, cur := peak[res], out[res]; p.Cmp(cur) > 0 {
+				out[res] = p
+			}
+		}
+	}
+	addResourceList(out, spec.Overhead)
+	return out
+}
+
+func addResourceList(into, add v1.ResourceList) {
+	for _, res := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+		if q, ok := add[res]; ok {
+			cur := into[res]
+			cur.Add(q)
+			into[res] = cur
+		}
+	}
+}
+
 // mergedContainers returns the pod's containers with `desired` resource keys
 // overridden, i.e. what the pod spec would look like after the resize. Only
 // containers and resource keys cpvpa manages change.
@@ -905,8 +1005,9 @@ func (r *podResizer) maybeFallbackEvict(
 	// same node, so a Deferred/Infeasible resize would only replace a working
 	// agent with a Pending twin. Actuation errors are exempt — the pod's
 	// current allocation already fits the node, so the replacement can start.
-	// So are rejections (resizeStatusRejected), e.g. a kubelet without
-	// in-place support: recreation is the only way such a pod converges.
+	// Rejections (resizeStatusRejected, e.g. a kubelet without in-place
+	// support) carry no fit signal: recreation is the only way such a pod
+	// converges, so it is allowed when the replacement fits (checked below).
 	if traits.nodeBound && (status == resizeStatusDeferred ||
 		(status == resizeStatusInfeasible && !hasActuationError(pod))) {
 		result.FallbackSkippedNodeBound++
@@ -935,6 +1036,32 @@ func (r *podResizer) maybeFallbackEvict(
 				pod.Namespace, pod.Name, age, formatResourceRequests(desired))
 		}
 		return
+	}
+	// Any other disruption of a node-bound pod (rejection, actuation error or
+	// mismatch) is only safe if the replacement fits: it lands on the same
+	// node at the desired size. A rollout of a self-healing node-bound
+	// target replaces every pod, so it also needs no pod reported as not
+	// fitting its node.
+	if traits.nodeBound {
+		if !selfHeals && *evictedThisCycle >= r.fallbackConfig.MaxPodsPerCycle {
+			return // can't disrupt it this cycle anyway; don't spend API calls
+		}
+		reason := ""
+		if selfHeals && traits.someDoNotFit {
+			reason = "a rollout would also replace pods the kubelet reported as not fitting their node"
+		} else if fits, detail, err := r.replacementFits(ctx, pod, desired, now); err != nil {
+			reason = fmt.Sprintf("could not check that the replacement fits node %q: %v", pod.Spec.NodeName, err)
+		} else if !fits {
+			reason = detail
+		}
+		if reason != "" {
+			result.FallbackSkippedNodeBound++
+			if r.tracker.firstFallbackSkip(pod.UID) {
+				logWarningf("pod=%s/%s not resized for %s, but not recreating it on node-bound target: %s (desired %s)",
+					pod.Namespace, pod.Name, age, reason, formatResourceRequests(desired))
+			}
+			return
+		}
 	}
 	if r.dryRun {
 		glog.Infof("dry-run: would fall back (recreate/delete) pod=%s/%s (not resized for %s)",
@@ -1058,6 +1185,7 @@ type resizeTracker struct {
 	evictionBlockedSince map[types.UID]time.Time
 	rejections           map[types.UID]rejectionEntry
 	conflicts            map[types.UID]conflictEntry // kept across clear(): see yieldToOtherManager
+	noFit                map[types.UID]noFitEntry
 	fallbackWarned       map[types.UID]bool
 }
 
@@ -1067,6 +1195,7 @@ func newResizeTracker() *resizeTracker {
 		evictionBlockedSince: make(map[types.UID]time.Time),
 		rejections:           make(map[types.UID]rejectionEntry),
 		conflicts:            make(map[types.UID]conflictEntry),
+		noFit:                make(map[types.UID]noFitEntry),
 		fallbackWarned:       make(map[types.UID]bool),
 	}
 }
@@ -1098,6 +1227,31 @@ func (t *resizeTracker) clear(uid types.UID) {
 type rejectionEntry struct {
 	reason     resizeRejection
 	desiredKey string
+}
+
+// noFitEntry remembers that a replacement for a pod did not fit its node.
+type noFitEntry struct {
+	desiredKey string
+	at         time.Time
+	detail     string
+}
+
+func (t *resizeTracker) setNoFit(uid types.UID, desiredKey string, now time.Time, detail string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.noFit[uid] = noFitEntry{desiredKey: desiredKey, at: now, detail: detail}
+}
+
+// cachedNoFit returns a remembered "does not fit" for the same desired
+// values younger than ttl.
+func (t *resizeTracker) cachedNoFit(uid types.UID, desiredKey string, now time.Time, ttl time.Duration) (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.noFit[uid]
+	if !ok || e.desiredKey != desiredKey || now.Sub(e.at) >= ttl {
+		return "", false
+	}
+	return e.detail, true
 }
 
 // conflictEntry records that a pod's managed fields were set by another
@@ -1246,6 +1400,11 @@ func (t *resizeTracker) retain(live map[types.UID]bool) {
 	for uid := range t.conflicts {
 		if !live[uid] {
 			delete(t.conflicts, uid)
+		}
+	}
+	for uid := range t.noFit {
+		if !live[uid] {
+			delete(t.noFit, uid)
 		}
 	}
 }

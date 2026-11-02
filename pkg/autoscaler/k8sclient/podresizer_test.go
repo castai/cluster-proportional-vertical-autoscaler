@@ -2246,7 +2246,9 @@ func TestResizeRunningPods_NodeBoundActuationErrorStillEvicted(t *testing.T) {
 			deleted = true
 			w.WriteHeader(http.StatusOK)
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			if !serveNodeFit(w, req, "4", "8Gi", nil) {
+				w.WriteHeader(http.StatusNotFound)
+			}
 		}
 	}))
 	defer server.Close()
@@ -2299,7 +2301,9 @@ func recordingPodServer(pod *v1.Pod, patches, disruptions *int) *httptest.Server
 			*disruptions++
 			w.WriteHeader(http.StatusCreated)
 		default:
-			w.WriteHeader(http.StatusNotFound)
+			if !serveNodeFit(w, req, "4", "8Gi", nil) {
+				w.WriteHeader(http.StatusNotFound)
+			}
 		}
 	}))
 }
@@ -2657,7 +2661,9 @@ func TestResizeRunningPods_UnrecognizedInvalidRejected(t *testing.T) {
 				*disruptions++
 				w.WriteHeader(http.StatusCreated)
 			default:
-				w.WriteHeader(http.StatusNotFound)
+				if !serveNodeFit(w, req, "4", "8Gi", nil) {
+					w.WriteHeader(http.StatusNotFound)
+				}
 			}
 		}))
 	}
@@ -3105,5 +3111,229 @@ func TestRequestAboveLimit(t *testing.T) {
 		if got := RequestAboveLimit(tc.current, tc.desired); (got != "") != tc.wantBad {
 			t.Errorf("%s: got %q, want violation=%v", tc.name, got, tc.wantBad)
 		}
+	}
+}
+
+// serveNodeFit answers the fallback's fit check for node-bound targets: a GET
+// of any node (with the given allocatable) and the node-wide pod LIST
+// (returning others). It reports whether it handled the request.
+func serveNodeFit(w http.ResponseWriter, req *http.Request, cpu, mem string, others []v1.Pod) bool {
+	switch {
+	case req.Method == "GET" && strings.HasPrefix(req.URL.Path, "/api/v1/nodes/"):
+		node := v1.Node{
+			TypeMeta:   metav1.TypeMeta{Kind: "Node", APIVersion: "v1"},
+			ObjectMeta: metav1.ObjectMeta{Name: strings.TrimPrefix(req.URL.Path, "/api/v1/nodes/")},
+			Status: v1.NodeStatus{Allocatable: v1.ResourceList{
+				v1.ResourceCPU: resource.MustParse(cpu), v1.ResourceMemory: resource.MustParse(mem),
+			}},
+		}
+		b, _ := json.Marshal(&node)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(b)
+		return true
+	case req.Method == "GET" && req.URL.Path == "/api/v1/pods":
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(podListResponse(others))
+		return true
+	}
+	return false
+}
+
+// fitRig serves one listed pod plus the fit-check endpoints, counting node
+// GETs, template patches and disruptions.
+type fitRig struct {
+	rig                                    *resizeRig
+	nodeGets, disruptions, templatePatches int
+}
+
+func newFitRig(t *testing.T, pod *v1.Pod, cpu, mem string, others []v1.Pod, nodeAPIBroken bool) *fitRig {
+	t.Helper()
+	fr := &fitRig{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(podListResponse([]v1.Pod{*pod}))
+		case req.Method == "DELETE", req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/eviction"):
+			fr.disruptions++
+			w.WriteHeader(http.StatusCreated)
+		case strings.HasPrefix(req.URL.Path, "/api/v1/nodes/"):
+			fr.nodeGets++
+			if nodeAPIBroken {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			serveNodeFit(w, req, cpu, mem, others)
+		default:
+			if !serveNodeFit(w, req, cpu, mem, others) {
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	fr.rig = newResizeRig(t, server)
+	fr.rig.pastGrace(string(pod.UID))
+	return fr
+}
+
+func (fr *fitRig) run(t *testing.T, selfHeals bool, desired map[string]v1.ResourceRequirements) resizeResult {
+	t.Helper()
+	target := &fakeResizeTarget{
+		selector: fr.rig.selector, namespace: "test", clientset: fr.rig.client,
+		selfHeals: func(context.Context) bool { return selfHeals },
+		patcher:   func(map[string]v1.ResourceRequirements) error { fr.templatePatches++; return nil },
+		nodeBound: true,
+	}
+	r := &podResizer{
+		resizeMode:     ResizeModeInPlaceOrRecreate,
+		fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+		clock:          clock.RealClock{}, clientset: fr.rig.client, tracker: fr.rig.tracker,
+	}
+	result, err := r.resizeRunningPods(context.Background(), target, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+// unsupportedDSPod is a DaemonSet pod on a node without in-place support
+// (running container, nil status.resources) at cpu=100m, memory=64Mi.
+func unsupportedDSPod() v1.Pod {
+	res := v1.ResourceRequirements{Requests: v1.ResourceList{
+		v1.ResourceCPU: resource.MustParse("100m"), v1.ResourceMemory: resource.MustParse("64Mi"),
+	}}
+	p := makePod("ds-a", v1.PodRunning, nil, res)
+	p.Spec.NodeName = "small-node"
+	p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", nil)}
+	return p
+}
+
+// TestResizeRunningPods_NodeBoundReplacementMustFit covers a DaemonSet pod
+// that can't resize in place (node without support). Recreating it is the
+// only way to converge, but only if the replacement fits its node; else the
+// node would lose its agent to a Pending twin.
+func TestResizeRunningPods_NodeBoundReplacementMustFit(t *testing.T) {
+	otherPod := func(cpu string) v1.Pod {
+		p := makePod("other", v1.PodRunning, nil, cpuReq(cpu))
+		p.Namespace = "kube-system"
+		p.UID = "other"
+		return p
+	}
+	for _, tc := range []struct {
+		name        string
+		cpu         string
+		others      []v1.Pod
+		desiredCPU  string
+		wantEvicted bool
+	}{
+		{"fits", "4", nil, "500m", true},
+		{"above allocatable", "1", nil, "2", false},
+		{"other pods fill the node", "1", []v1.Pod{otherPod("900m")}, "200m", false},
+		{"other pods leave room", "1", []v1.Pod{otherPod("500m")}, "200m", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			warnings := countWarnings(t)
+			pod := unsupportedDSPod()
+			others := append([]v1.Pod{pod}, tc.others...) // the pod itself must not count
+			fr := newFitRig(t, &pod, tc.cpu, "8Gi", others, false)
+			desired := cpuMem(tc.desiredCPU, "64Mi")
+
+			r := fr.run(t, false, desired)
+			if got := fr.disruptions == 1; got != tc.wantEvicted {
+				t.Fatalf("evicted=%v (FallbackSkippedNodeBound=%d), want %v", got, r.FallbackSkippedNodeBound, tc.wantEvicted)
+			}
+			if tc.wantEvicted {
+				return
+			}
+			fr.run(t, false, desired)
+			fr.run(t, false, desired)
+			if fr.disruptions != 0 || fr.nodeGets != 1 {
+				t.Errorf("over 3 polls: disruptions=%d node GETs=%d, want 0/1 (no-fit cached)", fr.disruptions, fr.nodeGets)
+			}
+			// one rejection warning (node without support) + one fit warning
+			if *warnings != 2 {
+				t.Errorf("warnings = %d, want 2", *warnings)
+			}
+		})
+	}
+}
+
+// TestResizeRunningPods_NodeBoundFitCheckFailsSafe: if the fit check can't
+// run (API error), the pod is not disrupted.
+func TestResizeRunningPods_NodeBoundFitCheckFailsSafe(t *testing.T) {
+	pod := unsupportedDSPod()
+	fr := newFitRig(t, &pod, "4", "8Gi", nil, true)
+	if r := fr.run(t, false, cpuMem("200m", "64Mi")); fr.disruptions != 0 || r.FallbackSkippedNodeBound != 1 {
+		t.Errorf("disruptions=%d FallbackSkippedNodeBound=%d, want 0/1", fr.disruptions, r.FallbackSkippedNodeBound)
+	}
+}
+
+// TestResizeRunningPods_NodeBoundRolloutBlockedByUnfitPod: on a self-healing
+// node-bound target (RollingUpdate DaemonSet) the fallback's template patch
+// replaces every pod, so it must not happen while another pod of the target
+// is reported Infeasible — even if this pod's own replacement would fit.
+func TestResizeRunningPods_NodeBoundRolloutBlockedByUnfitPod(t *testing.T) {
+	pod := unsupportedDSPod()
+	infeasible := makePod("ds-b", v1.PodRunning, infeasibleConds(), cpuReq("200m"))
+	infeasible.Spec.NodeName = "tiny-node"
+	st := cpuReq("100m")
+	infeasible.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &st)}
+
+	templatePatches := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods" {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(podListResponse([]v1.Pod{pod, infeasible}))
+			return
+		}
+		if !serveNodeFit(w, req, "4", "8Gi", nil) {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	rig := newResizeRig(t, server)
+	rig.pastGrace("ds-a")
+	target := &fakeResizeTarget{
+		selector: rig.selector, namespace: "test", clientset: rig.client,
+		selfHeals: func(context.Context) bool { return true },
+		patcher:   func(map[string]v1.ResourceRequirements) error { templatePatches++; return nil },
+		nodeBound: true,
+	}
+	r := &podResizer{
+		resizeMode:     ResizeModeInPlaceOrRecreate,
+		fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+		clock:          clock.RealClock{}, clientset: rig.client, tracker: rig.tracker,
+	}
+	result, err := r.resizeRunningPods(context.Background(), target, cpuMem("200m", "64Mi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if templatePatches != 0 {
+		t.Errorf("template patches = %d, want 0 (the rollout would replace the Infeasible pod too)", templatePatches)
+	}
+	if result.FallbackSkippedNodeBound != 1 {
+		t.Errorf("FallbackSkippedNodeBound = %d, want 1", result.FallbackSkippedNodeBound)
+	}
+}
+
+func TestPodRequests(t *testing.T) {
+	always := v1.ContainerRestartPolicyAlways
+	spec := &v1.PodSpec{
+		InitContainers: []v1.Container{
+			{Name: "sidecar", RestartPolicy: &always, Resources: cpuReq("100m")},
+			{Name: "big-init", Resources: cpuReq("2")},
+		},
+		Overhead: v1.ResourceList{v1.ResourceCPU: resource.MustParse("10m")},
+	}
+	// app 300m + sidecar 100m = 400m; init peak = sidecar 100m + 2 = 2.1;
+	// max = 2.1, + overhead 10m = 2.11
+	got := podRequests(spec, []v1.Container{{Name: "main", Resources: cpuReq("300m")}})
+	if cpu := got[v1.ResourceCPU]; cpu.Cmp(resource.MustParse("2110m")) != 0 {
+		t.Errorf("cpu = %s, want 2110m", cpu.String())
+	}
+	spec.InitContainers = spec.InitContainers[:1] // sidecar only: 400m + 10m
+	got = podRequests(spec, []v1.Container{{Name: "main", Resources: cpuReq("300m")}})
+	if cpu := got[v1.ResourceCPU]; cpu.Cmp(resource.MustParse("410m")) != 0 {
+		t.Errorf("cpu without big init = %s, want 410m", cpu.String())
 	}
 }
