@@ -3337,3 +3337,69 @@ func TestPodRequests(t *testing.T) {
 		t.Errorf("cpu without big init = %s, want 410m", cpu.String())
 	}
 }
+
+// TestResizeRunningPods_RejectionWarnsAgainForNewDesired: a desired-dependent
+// rejection (request above limit) warns again when it recurs under new
+// desired values, not on every poll for the same ones.
+func TestResizeRunningPods_RejectionWarnsAgainForNewDesired(t *testing.T) {
+	warnings := countWarnings(t)
+	res := cpuReq("100m")
+	res.Limits = v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")}
+	pod := makePod("pod-a", v1.PodRunning, nil, res)
+	pod.Spec.NodeName = "node-1"
+	st := res
+	pod.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &st)}
+	var patches, disruptions int
+	server := recordingPodServer(&pod, &patches, &disruptions)
+	defer server.Close()
+	rig := newResizeRig(t, server)
+
+	for _, cpu := range []string{"600m", "600m", "700m", "700m"} {
+		rig.run(map[string]v1.ResourceRequirements{"main": cpuReq(cpu)}, ResizeModeInPlace, stdFallback, false)
+	}
+	if *warnings != 2 || patches != 0 {
+		t.Errorf("warnings=%d patches=%d, want 2/0 (once per distinct desired value)", *warnings, patches)
+	}
+}
+
+// TestResizeRunningPods_UnschedulablePodSurfaced: a pod the scheduler can't
+// place is counted and warned about once, not counted as AlreadyOK, and
+// still patched if it needs a resize.
+func TestResizeRunningPods_UnschedulablePodSurfaced(t *testing.T) {
+	unschedulable := []v1.PodCondition{{
+		Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable,
+		Message: "0/2 nodes are available: 2 Insufficient cpu.",
+	}}
+	for _, tc := range []struct {
+		name        string
+		spec        string
+		wantPatches int
+	}{{"already at desired", "200m", 0}, {"needs a resize", "300m", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged []string
+			orig := logWarningf
+			logWarningf = func(format string, args ...interface{}) { logged = append(logged, fmt.Sprintf(format, args...)) }
+			t.Cleanup(func() { logWarningf = orig })
+
+			pod := makePod("pod-a", v1.PodPending, unschedulable, cpuReq(tc.spec))
+			var patches, disruptions int
+			server := recordingPodServer(&pod, &patches, &disruptions)
+			defer server.Close()
+			rig := newResizeRig(t, server)
+			for cycle := 0; cycle < 3; cycle++ {
+				r := rig.run(map[string]v1.ResourceRequirements{"main": cpuReq("200m")}, ResizeModeInPlace, stdFallback, false)
+				if r.Unschedulable != 1 || r.AlreadyOK != 0 {
+					t.Errorf("cycle %d: Unschedulable=%d AlreadyOK=%d, want 1/0", cycle, r.Unschedulable, r.AlreadyOK)
+				}
+			}
+			if len(logged) != 1 || !strings.Contains(logged[0], "Insufficient cpu") {
+				t.Errorf("warnings = %q, want one with the scheduler's message", logged)
+			}
+			// The listed pod never changes, so a pod that needs a resize is
+			// patched on every poll.
+			if patches != tc.wantPatches*3 {
+				t.Errorf("patches = %d, want %d", patches, tc.wantPatches*3)
+			}
+		})
+	}
+}

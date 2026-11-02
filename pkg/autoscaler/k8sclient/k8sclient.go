@@ -714,7 +714,7 @@ func (t *targetClient) NodeBound() bool {
 // Each underlying pod is already logged once when it first shows up; the
 // summary repeats the totals.
 type cycleProblems struct {
-	Rejected, Unsupported, FallbackSkippedNodeBound, FallbackSkippedOldSize, ExternalConflict, Errors int
+	Rejected, Unsupported, FallbackSkippedNodeBound, FallbackSkippedOldSize, ExternalConflict, Unschedulable, Errors int
 }
 
 // logCycle logs the cycle summary at V(1), raised to Warning when the
@@ -727,6 +727,7 @@ func (k *k8sClient) logCycle(result resizeResult) {
 		FallbackSkippedNodeBound: result.FallbackSkippedNodeBound,
 		FallbackSkippedOldSize:   result.FallbackSkippedOldSize,
 		ExternalConflict:         result.ExternalConflict,
+		Unschedulable:            result.Unschedulable,
 		Errors:                   result.Errors,
 	}
 	switch {

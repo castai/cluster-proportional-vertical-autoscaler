@@ -196,6 +196,7 @@ type resizeResult struct {
 	Unsupported              int // subset of Rejected: pods on nodes whose kubelet lacks InPlacePodVerticalScaling
 	ActuationUnknown         int // pods at desired spec whose kubelet reports no status resources (node without in-place support); treated as converged
 	WaitingToStart           int // scheduled pods skipped until at least one container is running
+	Unschedulable            int // pods the scheduler reports as Unschedulable (not counted as AlreadyOK)
 	Transient                int // transient errors (404 NotFound, 409 Conflict) per pod
 	Errors                   int // any other unexpected error per pod
 }
@@ -284,6 +285,19 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 		}
 
 		patchBody, needsPatch := buildResizePatch(pod, desired)
+		// A pod the scheduler can't place (e.g. a replacement after a
+		// fallback recreation) has nothing running to confirm, so it would
+		// otherwise count as AlreadyOK. Surface it; still patch it if it
+		// needs a resize, since a smaller size may let it schedule.
+		if msg, unschedulable := unschedulableReason(pod); unschedulable {
+			result.Unschedulable++
+			if r.tracker.firstWarning(pod.UID, "unschedulable") {
+				logWarningf("pod=%s/%s can't be scheduled: %s", pod.Namespace, pod.Name, msg)
+			}
+			if !needsPatch {
+				continue
+			}
+		}
 		if !needsPatch {
 			if status := classifyResize(pod); status == resizeStatusOK {
 				switch actuationState(pod, desired) {
@@ -676,6 +690,20 @@ func noneDecreased(pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool
 	return true
 }
 
+// unschedulableReason reports whether the scheduler marked a not yet
+// scheduled pod Unschedulable, with its message.
+func unschedulableReason(pod *v1.Pod) (string, bool) {
+	if pod.Spec.NodeName != "" {
+		return "", false
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == v1.PodScheduled && c.Status == v1.ConditionFalse && c.Reason == v1.PodReasonUnschedulable {
+			return c.Message, true
+		}
+	}
+	return "", false
+}
+
 // hasStartedBefore reports whether any container of the pod has run before
 // (restarted, or has a terminated last state) — e.g. a crash-looping pod
 // caught between restarts.
@@ -1011,7 +1039,7 @@ func (r *podResizer) maybeFallbackEvict(
 	if traits.nodeBound && (status == resizeStatusDeferred ||
 		(status == resizeStatusInfeasible && !hasActuationError(pod))) {
 		result.FallbackSkippedNodeBound++
-		if r.tracker.firstFallbackSkip(pod.UID) {
+		if r.tracker.firstWarning(pod.UID, "fallback-skip") {
 			msg := fmt.Sprintf("pod=%s/%s on node-bound target: not recreating %s pod on node %q — "+
 				"the replacement would ask the same node for the same resources (desired %s) and stay Pending",
 				pod.Namespace, pod.Name, status, pod.Spec.NodeName, formatResourceRequests(desired))
@@ -1030,7 +1058,7 @@ func (r *podResizer) maybeFallbackEvict(
 	// resumed. Leave it to whoever paused it.
 	if !traits.recreatesNew {
 		result.FallbackSkippedOldSize++
-		if r.tracker.firstFallbackSkip(pod.UID) {
+		if r.tracker.firstWarning(pod.UID, "fallback-skip") {
 			logWarningf("pod=%s/%s not resized for %s, but not recreating it: the target is paused or partitioned, "+
 				"so its controller would recreate it at the old size (desired %s)",
 				pod.Namespace, pod.Name, age, formatResourceRequests(desired))
@@ -1056,7 +1084,7 @@ func (r *podResizer) maybeFallbackEvict(
 		}
 		if reason != "" {
 			result.FallbackSkippedNodeBound++
-			if r.tracker.firstFallbackSkip(pod.UID) {
+			if r.tracker.firstWarning(pod.UID, "fallback-skip") {
 				logWarningf("pod=%s/%s not resized for %s, but not recreating it on node-bound target: %s (desired %s)",
 					pod.Namespace, pod.Name, age, reason, formatResourceRequests(desired))
 			}
@@ -1186,7 +1214,7 @@ type resizeTracker struct {
 	rejections           map[types.UID]rejectionEntry
 	conflicts            map[types.UID]conflictEntry // kept across clear(): see yieldToOtherManager
 	noFit                map[types.UID]noFitEntry
-	fallbackWarned       map[types.UID]bool
+	warned               map[types.UID]map[string]bool // warn-once per (pod, kind)
 }
 
 func newResizeTracker() *resizeTracker {
@@ -1196,7 +1224,7 @@ func newResizeTracker() *resizeTracker {
 		rejections:           make(map[types.UID]rejectionEntry),
 		conflicts:            make(map[types.UID]conflictEntry),
 		noFit:                make(map[types.UID]noFitEntry),
-		fallbackWarned:       make(map[types.UID]bool),
+		warned:               make(map[types.UID]map[string]bool),
 	}
 }
 
@@ -1219,7 +1247,7 @@ func (t *resizeTracker) clear(uid types.UID) {
 	delete(t.notResizedSince, uid)
 	delete(t.evictionBlockedSince, uid)
 	delete(t.rejections, uid)
-	delete(t.fallbackWarned, uid)
+	delete(t.warned[uid], "fallback-skip") // other warn-once kinds (e.g. unschedulable) outlive a successful patch
 }
 
 // rejectionEntry is a recorded rejection plus the desired values
@@ -1322,14 +1350,15 @@ func (t *resizeTracker) keepClock(uid types.UID) {
 }
 
 // setRejection records a pod's rejection for the given desired values. It
-// returns true when the pod had no rejection or a different reason, so the
-// caller warns once per (pod, reason) instead of on every poll.
+// returns true when the pod had no rejection, a different reason, or a
+// desired-dependent reason under new desired values, so the caller warns
+// once per occurrence instead of on every poll.
 func (t *resizeTracker) setRejection(uid types.UID, reason resizeRejection, desiredKey string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	prev, ok := t.rejections[uid]
 	t.rejections[uid] = rejectionEntry{reason: reason, desiredKey: desiredKey}
-	return !ok || prev.reason != reason
+	return !ok || prev.reason != reason || (!reason.podStable() && prev.desiredKey != desiredKey)
 }
 
 // rejection returns the pod's recorded rejection if it still applies:
@@ -1346,16 +1375,18 @@ func (t *resizeTracker) rejection(uid types.UID, desiredKey string) (resizeRejec
 	return e.reason, true
 }
 
-// firstFallbackSkip reports, once per pod UID, that the fallback declined to
-// disrupt the pod (node-bound or paused/partitioned target), so the reason
-// is logged once instead of every poll.
-func (t *resizeTracker) firstFallbackSkip(uid types.UID) bool {
+// firstWarning reports true the first time it is called for a (pod, kind)
+// pair, so a condition is logged once per pod instead of every poll.
+func (t *resizeTracker) firstWarning(uid types.UID, kind string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.fallbackWarned[uid] {
+	if t.warned[uid][kind] {
 		return false
 	}
-	t.fallbackWarned[uid] = true
+	if t.warned[uid] == nil {
+		t.warned[uid] = make(map[string]bool)
+	}
+	t.warned[uid][kind] = true
 	return true
 }
 
@@ -1392,9 +1423,9 @@ func (t *resizeTracker) retain(live map[types.UID]bool) {
 			delete(t.rejections, uid)
 		}
 	}
-	for uid := range t.fallbackWarned {
+	for uid := range t.warned {
 		if !live[uid] {
-			delete(t.fallbackWarned, uid)
+			delete(t.warned, uid)
 		}
 	}
 	for uid := range t.conflicts {
