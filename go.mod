@@ -1,6 +1,6 @@
 module github.com/kubernetes-sigs/cluster-proportional-vertical-autoscaler
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/golang/glog v1.2.5

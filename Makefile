@@ -31,15 +31,11 @@ ALL_PLATFORMS ?= linux/amd64 linux/arm64
 
 # The "FROM" part of the Dockerfile.  This should be a manifest-list which
 # supports all of the platforms listed in ALL_PLATFORMS.
-# Pinned to the current digest of cgr.dev/chainguard/static:latest, which
-# ships ca-certificates-bundle 20261020-r0.  Debian-based images (including
-# gcr.io/distroless/static, ca-certificates 20250419+deb13u1) only distrust
-# "emSign ECC Root CA - G3" and still ship "emSign Root CA - C1" and
-# "emSign ECC Root CA - C3", which Mozilla removed after the eMudhra incident
-# (CVE-2026-111943 / CVE-2026-111944).  The Chainguard bundle drops all three;
-# only "emSign Root CA - G1" remains.  Do not move to a digest whose
+# Pinned to a current digest of cgr.dev/chainguard/static:latest, which
+# ships ca-certificates-bundle 20261118-r0 and drops all distrusted eMudhra
+# roots (CVE-2026-111943 / CVE-2026-111944). Do not move to a digest whose
 # ca-certificates-bundle is older than 20260909-r3.
-BASE_IMAGE ?= cgr.dev/chainguard/static@sha256:fc42af33e643f20d08baf03cddcc1c02ba57052dfb02edb0d79f3fc47bcea8d9
+BASE_IMAGE ?= cgr.dev/chainguard/static@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80
 
 # Where to push the docker images.
 REGISTRY ?= gcr.io/k8s-staging-cpa
@@ -73,7 +69,7 @@ ARCH := $(if $(GOARCH),$(GOARCH),$(shell GOTOOLCHAIN=local go env GOARCH))
 
 TAG := $(VERSION)__$(OS)_$(ARCH)
 
-GO_VERSION := 1.26.11
+GO_VERSION := 1.26.12
 BUILD_IMAGE := golang:$(GO_VERSION)-alpine
 
 BIN_EXTENSION :=
