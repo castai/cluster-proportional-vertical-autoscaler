@@ -19,6 +19,7 @@ package k8sclient
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -647,5 +648,87 @@ func TestFetchSpec_RejectsOwnedReplicaSet(t *testing.T) {
 	}
 	if _, err := tc.TemplatePatchSafe(context.Background()); err == nil || !strings.Contains(err.Error(), "Deployment/web") {
 		t.Errorf("err = %v, want error naming owning Deployment/web", err)
+	}
+}
+
+// TestPatchTemplate_IncludesIdentityMetadata verifies Finding 7: template
+// patches include the fetched UID and ResourceVersion when cachedSpec is
+// populated, protecting against concurrent strategy changes or object reuse.
+func TestPatchTemplate_IncludesIdentityMetadata(t *testing.T) {
+	rs := &appsv1.ReplicaSet{
+		TypeMeta:   metav1.TypeMeta{Kind: "ReplicaSet", APIVersion: "apps/v1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "rs-uid-1", ResourceVersion: "77"},
+		Spec: appsv1.ReplicaSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			Template: apiv1.PodTemplateSpec{Spec: apiv1.PodSpec{Containers: []apiv1.Container{{
+				Name:      "main",
+				Resources: apiv1.ResourceRequirements{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("100m")}},
+			}}}},
+		},
+	}
+	var gotBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var obj interface{}
+		switch {
+		case req.URL.Path == "/api":
+			obj = &metav1.APIVersions{Versions: []string{"v1"}}
+		case req.URL.Path == "/apis":
+			obj = &metav1.APIGroupList{Groups: []metav1.APIGroup{{
+				Name:             "apps",
+				Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "apps/v1", Version: "v1"}},
+				PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"},
+			}}}
+		case req.URL.Path == "/apis/apps/v1":
+			obj = &metav1.APIResourceList{GroupVersion: "apps/v1", APIResources: []metav1.APIResource{
+				{Name: "replicasets", Namespaced: true, Kind: "ReplicaSet"},
+			}}
+		case req.URL.Path == "/apis/apps/v1/namespaces/default/replicasets/web":
+			if req.Method == http.MethodPatch {
+				gotBody, _ = io.ReadAll(req.Body)
+				updated := rs.DeepCopy()
+				updated.ResourceVersion = "78"
+				updated.Spec.Template.Spec.Containers[0].Resources.Requests[apiv1.ResourceCPU] = resource.MustParse("200m")
+				obj = updated
+			} else {
+				obj = rs
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		b, _ := json.Marshal(obj)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(b)
+	}))
+	defer server.Close()
+
+	client := clientset.NewForConfigOrDie(&restclient.Config{Host: server.URL})
+	meta, err := makeTarget(client, "replicaset/web", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := &targetClient{meta: *meta, clientset: client}
+	ctx := context.Background()
+	if _, err := tc.TemplatePatchSafe(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]apiv1.ResourceRequirements{"main": {Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("200m")}}}
+	if _, err := tc.PatchTemplate(ctx, want); err != nil {
+		t.Fatalf("PatchTemplate: %v", err)
+	}
+	var parsed struct {
+		Metadata struct {
+			UID             string `json:"uid"`
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(gotBody, &parsed); err != nil {
+		t.Fatalf("unmarshal patch: %v", err)
+	}
+	if parsed.Metadata.UID != "rs-uid-1" || parsed.Metadata.ResourceVersion != "77" {
+		t.Errorf("template patch metadata = %+v, want uid=rs-uid-1 rv=77", parsed.Metadata)
+	}
+	if tc.cachedSpec.ResourceVersion != "78" {
+		t.Errorf("cached ResourceVersion = %q, want 78", tc.cachedSpec.ResourceVersion)
 	}
 }

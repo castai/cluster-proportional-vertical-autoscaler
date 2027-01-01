@@ -1274,3 +1274,52 @@ func TestPollAPIServer_OwnedReplicaSetRejected(t *testing.T) {
 		t.Errorf("writes = resize:%d templatePatched:%v, want 0/false", rec.resizePatchCount(), rec.templatePatched())
 	}
 }
+
+// TestPollAPIServer_DegradedInPlaceOrRecreateRejectsOwnedReplicaSet verifies
+// Finding 8: when InPlaceOrRecreate degrades to Recreate (missing pods/resize
+// or server < 1.33), targeting a controller-owned ReplicaSet is still rejected
+// with zero writes, while a standalone ReplicaSet still succeeds.
+func TestPollAPIServer_DegradedInPlaceOrRecreateRejectsOwnedReplicaSet(t *testing.T) {
+	const baseConfig = `{"main":{"requests":{"cpu":{"base":"20m"}}}}`
+	for _, tc := range []struct {
+		name          string
+		hasResize     bool
+		serverVersion string
+		owned         bool
+		wantErr       bool
+	}{
+		{"owned RS, missing subresource", false, "v1.34.0", true, true},
+		{"owned RS, server 1.32", true, "v1.32.4", true, true},
+		{"standalone RS, degraded mode succeeds", false, "v1.34.0", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := replicaset("web-abc12", ctr("main", "10m"))
+			if tc.owned {
+				rs.OwnerReferences = []metav1.OwnerReference{controllerRef("Deployment", "web")}
+			}
+			cluster := fakeCluster{
+				cores:         []int{2},
+				target:        rs,
+				pods:          []apiv1.Pod{ownedPod("web-abc12-a", "web-abc12", ctr("main", "10m"))},
+				hasResize:     tc.hasResize,
+				serverVersion: tc.serverVersion,
+			}
+			rec, err := runPoll(t, scenario{cluster: cluster, mode: k8sclient.ResizeModeInPlaceOrRecreate, config: baseConfig})
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "Deployment/web") {
+					t.Fatalf("err = %v, want error naming Deployment/web", err)
+				}
+				if rec.templatePatched() || rec.resizePatchCount() != 0 {
+					t.Errorf("writes = resize:%d templatePatched:%v, want 0/false", rec.resizePatchCount(), rec.templatePatched())
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !rec.templatePatched() {
+					t.Errorf("expected template patch for standalone RS in degraded mode")
+				}
+			}
+		})
+	}
+}
