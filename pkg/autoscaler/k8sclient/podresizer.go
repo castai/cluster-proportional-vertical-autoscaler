@@ -183,13 +183,18 @@ type targetTraits struct {
 	effectiveReplicas int32
 }
 
+type pendingRollout struct {
+	pod *v1.Pod
+	age time.Duration
+}
+
 // cycleState holds mutable per-cycle budgets and caches shared across pods.
 type cycleState struct {
-	evicted         int    // completed evictions/deletes this cycle (vs MaxPodsPerCycle)
-	disrupted       int    // disruptive operations attempted this cycle (restart /resize, eviction/delete, rollout)
-	templatePatched bool   // whether PatchTemplate already changed the workload template this cycle
-	fleetChecked    bool   // whether RollingUpdate DaemonSet fleet fit was already assessed this cycle
-	fleetReason     string // non-empty if the fleet fit check failed or found an unfit node
+	evicted        int              // completed evictions/deletes this cycle (vs MaxPodsPerCycle)
+	disrupted      int              // disruptive operations attempted this cycle (restart /resize, eviction/delete, rollout)
+	pendingRollout []pendingRollout // self-healing pods awaiting deferred workload-wide template rollout
+	fleetChecked   bool             // whether RollingUpdate DaemonSet fleet fit was already assessed this cycle
+	fleetReason    string           // non-empty if the fleet fit check failed or found an unfit node
 }
 
 // podResizer orchestrates in-place pod resizing and recreation fallback.
@@ -257,7 +262,7 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 		return result, fmt.Errorf("desired replicas check: %w", err)
 	}
 	effectiveReplicas := desiredReplicas
-	if effectiveReplicas == 0 {
+	if int32(len(pods)) > effectiveReplicas {
 		effectiveReplicas = int32(len(pods))
 	}
 	desiredKey := resourcesKey(desired)
@@ -290,8 +295,9 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 		}
 	}
 
+	templatePatched := false
 	ensureTemplate := func() (bool, error) {
-		if cycle.templatePatched {
+		if templatePatched {
 			return true, nil // already changed earlier this cycle
 		}
 		changed, err := target.PatchTemplate(ctx, desired)
@@ -299,7 +305,7 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 			return false, err
 		}
 		if changed {
-			cycle.templatePatched = true
+			templatePatched = true
 		}
 		return changed, nil
 	}
@@ -422,9 +428,13 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 		// are never restarted simultaneously (pods/resize does not check PDBs).
 		// Unscheduled pods (NodeName == "") have no running container to
 		// interrupt and are exempt so shrinking them can unblock scheduling.
+		// When all restart-affected managed containers are already stopped
+		// (e.g. CrashLoopBackOff), allow one recovery resize per cycle without
+		// requiring healthy siblings so an all-crashing workload can recover.
 		restartRequired := pod.Spec.NodeName != "" && needsContainerRestart(pod, desired)
-		if restartRequired && traits.effectiveReplicas >= 2 {
-			if cycle.disrupted > 0 || !canDisruptPod(pod, pods, traits.effectiveReplicas, desired) {
+		if restartRequired {
+			recoveryResize := affectedManagedContainersStopped(pod, desired)
+			if cycle.disrupted > 0 || (!recoveryResize && traits.effectiveReplicas >= 2 && !canDisruptPod(pod, pods, traits.effectiveReplicas, desired)) {
 				glog.V(2).Infof("deferring restart-required /resize for pod=%s/%s until siblings are ready",
 					pod.Namespace, pod.Name)
 				continue
@@ -524,6 +534,14 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 			result.ActuationUnknown++
 			r.tracker.clear(updated.UID)
 		}
+	}
+
+	// Execute any deferred workload-wide fallback rollout after inspecting
+	// every pod in this cycle (so admission conflicts, incomplete scans,
+	// same-cycle disruptions, and previous-cycle unresolved restarts are all
+	// accounted for regardless of pod iteration order).
+	if len(cycle.pendingRollout) > 0 {
+		r.executePendingRollout(ctx, pods, desired, now, traits, ensureTemplate, cycle, &result)
 	}
 
 	return result, nil
@@ -718,6 +736,42 @@ func hasManagedContainer(pod *v1.Pod, desired map[string]v1.ResourceRequirements
 		}
 	}
 	return false
+}
+
+// affectedManagedContainersStopped reports whether every managed container in
+// pod that would be restarted by applying desired (a changed cpu/memory field
+// with RestartContainer policy) is currently not running (e.g. CrashLoopBackOff).
+// Unmanaged sidecars and non-restarting containers are ignored.
+func affectedManagedContainersStopped(pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool {
+	statusByName := make(map[string]*v1.ContainerStatus, len(pod.Status.ContainerStatuses))
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		statusByName[cs.Name] = cs
+	}
+	sawAffected := false
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		want, managed := desired[c.Name]
+		if !managed {
+			continue
+		}
+		affected := false
+		for _, resName := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+			if resourceDimensionChanged(c.Resources, want, resName) &&
+				containerRestartPolicy(c, resName) == v1.RestartContainer {
+				affected = true
+				break
+			}
+		}
+		if !affected {
+			continue
+		}
+		sawAffected = true
+		if cs := statusByName[c.Name]; cs != nil && cs.State.Running != nil {
+			return false
+		}
+	}
+	return sawAffected
 }
 
 // needsContainerRestart reports whether applying desired to pod changes a cpu
@@ -1088,13 +1142,19 @@ func (r *podResizer) replacementFits(ctx context.Context, pod *v1.Pod, desired m
 		}
 	}
 	need := podRequests(&pod.Spec, mergedContainers(pod, desired))
+	if fits, detail := checkNodeFit(node, used, need); !fits {
+		r.tracker.setNoFit(pod.UID, key, now, detail)
+		return false, detail, nil
+	}
+	return true, "", nil
+}
+
+func checkNodeFit(node *v1.Node, used, need v1.ResourceList) (bool, string) {
 	for _, res := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
 		alloc, ok := node.Status.Allocatable[res]
 		if !ok {
 			if n := need[res]; n.Sign() > 0 {
-				detail := fmt.Sprintf("node %q is missing allocatable %s", pod.Spec.NodeName, res)
-				r.tracker.setNoFit(pod.UID, key, now, detail)
-				return false, detail, nil
+				return false, fmt.Sprintf("node %q is missing allocatable %s", node.Name, res)
 			}
 			continue
 		}
@@ -1104,19 +1164,18 @@ func (r *podResizer) replacementFits(ctx context.Context, pod *v1.Pod, desired m
 			free := alloc.DeepCopy()
 			free.Sub(used[res])
 			n := need[res]
-			detail := fmt.Sprintf("the replacement would not fit node %q: it requests %s=%s, %s is free (allocatable %s)",
-				pod.Spec.NodeName, res, n.String(), free.String(), alloc.String())
-			r.tracker.setNoFit(pod.UID, key, now, detail)
-			return false, detail, nil
+			return false, fmt.Sprintf("the replacement would not fit node %q: it requests %s=%s, %s is free (allocatable %s)",
+				node.Name, res, n.String(), free.String(), alloc.String())
 		}
 	}
-	return true, "", nil
+	return true, ""
 }
 
 // checkDaemonSetFleetFit verifies before a RollingUpdate DaemonSet template
-// rollout that every active owned pod's replacement fits its node. Results are
-// cached in cycle for the current poll. Any unfit node, missing node name,
-// lookup error, or deadline expiration aborts the rollout.
+// rollout that every active owned pod's replacement fits its node. Instead of
+// issuing 2 API calls per node (which hits client-go's default rate limit on
+// larger clusters), it builds one paginated cycle-local snapshot of nodes and
+// non-terminal pods and evaluates every replacement in memory.
 func (r *podResizer) checkDaemonSetFleetFit(
 	ctx context.Context,
 	pods []v1.Pod,
@@ -1128,25 +1187,108 @@ func (r *podResizer) checkDaemonSetFleetFit(
 		return cycle.fleetReason
 	}
 	cycle.fleetChecked = true
+	key := resourcesKey(desired)
+
+	// Fast path: check cached negative fit entries and missing node names
+	// before making any API calls.
+	ownedUIDs := make(map[types.UID]bool, len(pods))
 	for i := range pods {
 		p := &pods[i]
 		if (p.Status.Phase != v1.PodRunning && p.Status.Phase != v1.PodPending) || p.DeletionTimestamp != nil {
 			continue
 		}
-		if err := ctx.Err(); err != nil {
-			cycle.fleetReason = fmt.Sprintf("fleet fit check interrupted: %v", err)
-			return cycle.fleetReason
-		}
 		if p.Spec.NodeName == "" {
 			cycle.fleetReason = fmt.Sprintf("pod %s/%s has no assigned node yet", p.Namespace, p.Name)
 			return cycle.fleetReason
 		}
-		fits, detail, err := r.replacementFits(ctx, p, desired, now)
-		if err != nil {
-			cycle.fleetReason = fmt.Sprintf("could not check that the replacement fits node %q: %v", p.Spec.NodeName, err)
+		if detail, ok := r.tracker.cachedNoFit(p.UID, key, now, r.fallbackConfig.GracePeriod); ok {
+			cycle.fleetReason = detail
 			return cycle.fleetReason
 		}
-		if !fits {
+		ownedUIDs[p.UID] = true
+	}
+
+	const pageLimit = 500
+	nodesByName := make(map[string]*v1.Node)
+	var cont string
+	for {
+		list, err := r.clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+			Limit:    pageLimit,
+			Continue: cont,
+		})
+		if err != nil {
+			cycle.fleetReason = fmt.Sprintf("could not list nodes for fleet fit check: %v", err)
+			return cycle.fleetReason
+		}
+		for i := range list.Items {
+			n := list.Items[i]
+			nodesByName[n.Name] = &n
+		}
+		if list.Continue == "" {
+			break
+		}
+		cont = list.Continue
+	}
+
+	nodeUsed := make(map[string]v1.ResourceList)
+	ownedContrib := make(map[types.UID]v1.ResourceList, len(ownedUIDs))
+	cont = ""
+	for {
+		list, err := r.clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+			FieldSelector: "status.phase!=Succeeded,status.phase!=Failed",
+			Limit:         pageLimit,
+			Continue:      cont,
+		})
+		if err != nil {
+			cycle.fleetReason = fmt.Sprintf("could not list pods for fleet fit check: %v", err)
+			return cycle.fleetReason
+		}
+		for i := range list.Items {
+			p := &list.Items[i]
+			if p.Spec.NodeName == "" {
+				continue
+			}
+			req := otherPodRequests(p)
+			if nodeUsed[p.Spec.NodeName] == nil {
+				nodeUsed[p.Spec.NodeName] = v1.ResourceList{}
+			}
+			addResourceList(nodeUsed[p.Spec.NodeName], req)
+			if ownedUIDs[p.UID] {
+				ownedContrib[p.UID] = req
+			}
+		}
+		if list.Continue == "" {
+			break
+		}
+		cont = list.Continue
+	}
+
+	for i := range pods {
+		p := &pods[i]
+		if !ownedUIDs[p.UID] {
+			continue
+		}
+		node := nodesByName[p.Spec.NodeName]
+		if node == nil {
+			cycle.fleetReason = fmt.Sprintf("could not find node %q in cluster node list", p.Spec.NodeName)
+			return cycle.fleetReason
+		}
+		used := v1.ResourceList{}
+		if total := nodeUsed[p.Spec.NodeName]; total != nil {
+			addResourceList(used, total)
+		}
+		if self := ownedContrib[p.UID]; self != nil {
+			for _, res := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+				if q, ok := self[res]; ok {
+					cur := used[res].DeepCopy()
+					cur.Sub(q)
+					used[res] = cur
+				}
+			}
+		}
+		need := podRequests(&p.Spec, mergedContainers(p, desired))
+		if fits, detail := checkNodeFit(node, used, need); !fits {
+			r.tracker.setNoFit(p.UID, key, now, detail)
 			cycle.fleetReason = detail
 			return cycle.fleetReason
 		}
@@ -1486,18 +1628,15 @@ func (r *podResizer) maybeFallbackEvict(
 	}
 	// Any other disruption of a node-bound pod (rejection, actuation error or
 	// mismatch) is only safe if the replacement fits: it lands on the same
-	// node at the desired size. A rollout of a self-healing node-bound
-	// target replaces every pod, so every affected node must fit.
-	if traits.nodeBound {
-		if !selfHeals && cycle.evicted >= r.fallbackConfig.MaxPodsPerCycle {
+	// node at the desired size. For self-healing node-bound targets
+	// (RollingUpdate DaemonSets), fleet fit is checked once after the pod loop
+	// in executePendingRollout so it does not starve earlier pods or repeat work.
+	if traits.nodeBound && !selfHeals {
+		if cycle.evicted >= r.fallbackConfig.MaxPodsPerCycle {
 			return // can't disrupt it this cycle anyway; don't spend API calls
 		}
 		reason := ""
-		if selfHeals && traits.someDoNotFit {
-			reason = "a rollout would also replace pods the kubelet reported as not fitting their node"
-		} else if selfHeals {
-			reason = r.checkDaemonSetFleetFit(ctx, pods, desired, now, cycle)
-		} else if fits, detail, err := r.replacementFits(ctx, pod, desired, now); err != nil {
+		if fits, detail, err := r.replacementFits(ctx, pod, desired, now); err != nil {
 			reason = fmt.Sprintf("could not check that the replacement fits node %q: %v", pod.Spec.NodeName, err)
 		} else if !fits {
 			reason = detail
@@ -1522,16 +1661,10 @@ func (r *podResizer) maybeFallbackEvict(
 	// permanent no-op, whereas evicting only this pod recreates it at desired
 	// without rolling healthy (or conflict-protected) siblings.
 	targetedEvict := selfHeals && !traits.nodeBound && target.PodRecreatesAtDesired(ctx, pod, desired)
-	if selfHeals && !targetedEvict && traits.hasProtectedConflict {
-		if r.tracker.firstWarning(pod.UID, "fallback-skip") {
-			logWarningf("pod=%s/%s not resized for %s, but skipping workload rollout: another pod is yielded to an external resizer or admission webhook",
-				pod.Namespace, pod.Name, age)
-		}
-		return
-	}
-	if selfHeals && !targetedEvict && cycle.disrupted > 0 && !cycle.templatePatched {
-		glog.V(2).Infof("deferring workload rollout for pod=%s/%s: another disruptive action already ran this cycle",
-			pod.Namespace, pod.Name)
+	if selfHeals && !targetedEvict {
+		// Defer workload-wide template rollout until after all pods in this
+		// cycle have been processed (see executePendingRollout).
+		cycle.pendingRollout = append(cycle.pendingRollout, pendingRollout{pod: pod, age: age})
 		return
 	}
 	if targetedEvict {
@@ -1545,49 +1678,38 @@ func (r *podResizer) maybeFallbackEvict(
 			return
 		}
 	} else if !selfHeals {
-		// Respect MaxPodsPerCycle, and also do not mix a direct disruption
-		// with an earlier RestartContainer resize or ambiguous failed attempt.
+		// Respect MaxPodsPerCycle, and do not mix a direct disruption with an
+		// earlier RestartContainer resize or ambiguous failed attempt. For
+		// multi-replica non-node-bound targets (bare ReplicaSets and OnDelete
+		// StatefulSets), also require healthy siblings so consecutive polls
+		// cannot evict the last available replica.
 		if cycle.evicted >= r.fallbackConfig.MaxPodsPerCycle || cycle.disrupted > cycle.evicted {
 			return
 		}
+		if !traits.nodeBound && traits.effectiveReplicas >= 2 {
+			if cycle.disrupted > 0 || !canDisruptPod(pod, pods, traits.effectiveReplicas, desired) {
+				glog.V(2).Infof("deferring direct fallback eviction for pod=%s/%s until siblings are ready",
+					pod.Namespace, pod.Name)
+				return
+			}
+		}
 	}
 	if !targetedEvict {
-		alreadyPatched := cycle.templatePatched
-		changed, err := ensureTemplate()
+		// Non-self-healing targets: ensure the template is updated before
+		// disrupting the pod. Reserve the disruption slot before calling
+		// ensureTemplate so an ambiguous template failure does not leave
+		// disruption budget available to later pods.
+		cycle.disrupted++
+		_, err := ensureTemplate()
 		if err != nil {
 			glog.Errorf("fallback: template patch failed, not recreating pod=%s/%s this cycle: %v",
 				pod.Namespace, pod.Name, err)
 			result.Errors++
 			return
 		}
-		if selfHeals {
-			if changed {
-				if !alreadyPatched {
-					cycle.disrupted++
-				}
-				glog.Infof("fallback: template updated; controller will recreate pod=%s/%s (not resized for %s)",
-					pod.Namespace, pod.Name, age)
-				result.RecreateTriggered++
-				r.tracker.clear(pod.UID)
-				return
-			}
-			// The template already matches desired (a prior cycle, or another pod,
-			// triggered the rollout) yet this pod is still stuck past the grace
-			// period. Re-patching is a no-op and would not start a new rollout, so
-			// do NOT report a recreate or reset the clock — that would mask a
-			// permanently wedged pod. The rollout is most likely blocked because the
-			// desired size is unschedulable; surface it instead.
-			result.RecreateStuck++
-			if age > 3*r.fallbackConfig.GracePeriod {
-				glog.Errorf("pod=%s/%s still not resized %s after its template was already brought to the desired size; "+
-					"the rollout is likely wedged (desired size may be unschedulable) — manual intervention may be needed",
-					pod.Namespace, pod.Name, age)
-			} else {
-				glog.V(2).Infof("pod=%s/%s still not resized %s; template already at desired, awaiting controller rollout",
-					pod.Namespace, pod.Name, age)
-			}
-			return
-		}
+		// Template update succeeded for a non-self-healing target (does not
+		// roll pods on its own); release before reserving for eviction below.
+		cycle.disrupted--
 	}
 
 	// Reserve the disruption slot before sending the eviction/delete request;
@@ -1640,6 +1762,108 @@ func (r *podResizer) maybeFallbackEvict(
 	result.Evicted++
 	cycle.evicted++
 	r.tracker.clear(pod.UID)
+}
+
+// executePendingRollout runs a deferred workload-wide template fallback for a
+// self-healing target after all pods in the cycle have been evaluated.
+func (r *podResizer) executePendingRollout(
+	ctx context.Context,
+	pods []v1.Pod,
+	desired map[string]v1.ResourceRequirements,
+	now time.Time,
+	traits targetTraits,
+	ensureTemplate func() (bool, error),
+	cycle *cycleState,
+	result *resizeResult,
+) {
+	if ctx.Err() != nil {
+		glog.V(2).Infof("deferring workload rollout: resize cycle was truncated (%v)", ctx.Err())
+		return
+	}
+	if traits.hasProtectedConflict {
+		for _, pr := range cycle.pendingRollout {
+			if r.tracker.firstWarning(pr.pod.UID, "fallback-skip") {
+				logWarningf("pod=%s/%s not resized for %s, but skipping workload rollout: another pod is yielded to an external resizer or admission webhook",
+					pr.pod.Namespace, pr.pod.Name, pr.age)
+			}
+		}
+		return
+	}
+	if cycle.disrupted > 0 {
+		glog.V(2).Infof("deferring workload rollout: another disruptive action already ran this cycle")
+		return
+	}
+	// Do not start a workload-wide rollout while a sibling pod still has an
+	// unresolved restart-required resize from a previous cycle (e.g. Deferred).
+	triggering := make(map[types.UID]bool, len(cycle.pendingRollout))
+	for _, pr := range cycle.pendingRollout {
+		triggering[pr.pod.UID] = true
+	}
+	for i := range pods {
+		p := &pods[i]
+		if (p.Status.Phase != v1.PodRunning && p.Status.Phase != v1.PodPending) || p.DeletionTimestamp != nil {
+			continue
+		}
+		if triggering[p.UID] {
+			continue
+		}
+		if podHasUnresolvedRestart(p, desired) {
+			glog.V(2).Infof("deferring workload rollout: sibling pod=%s/%s has an unresolved restart-required resize",
+				p.Namespace, p.Name)
+			return
+		}
+	}
+	if traits.nodeBound {
+		reason := ""
+		if traits.someDoNotFit {
+			reason = "a rollout would also replace pods the kubelet reported as not fitting their node"
+		} else {
+			reason = r.checkDaemonSetFleetFit(ctx, pods, desired, now, cycle)
+		}
+		if reason != "" {
+			for _, pr := range cycle.pendingRollout {
+				result.FallbackSkippedNodeBound++
+				if r.tracker.firstWarning(pr.pod.UID, "fallback-skip") {
+					logWarningf("pod=%s/%s not resized for %s, but not recreating it on node-bound target: %s (desired %s)",
+						pr.pod.Namespace, pr.pod.Name, pr.age, reason, formatResourceRequests(desired))
+				}
+			}
+			return
+		}
+	}
+
+	// Reserve disruption capacity before calling ensureTemplate so an
+	// ambiguous template PATCH failure keeps the slot consumed.
+	cycle.disrupted++
+	changed, err := ensureTemplate()
+	if err != nil {
+		first := cycle.pendingRollout[0]
+		glog.Errorf("fallback: template patch failed, not recreating pod=%s/%s this cycle: %v",
+			first.pod.Namespace, first.pod.Name, err)
+		result.Errors++
+		return
+	}
+	if !changed {
+		cycle.disrupted--
+		for _, pr := range cycle.pendingRollout {
+			result.RecreateStuck++
+			if pr.age > 3*r.fallbackConfig.GracePeriod {
+				glog.Errorf("pod=%s/%s still not resized %s after its template was already brought to the desired size; "+
+					"the rollout is likely wedged (desired size may be unschedulable) — manual intervention may be needed",
+					pr.pod.Namespace, pr.pod.Name, pr.age)
+			} else {
+				glog.V(2).Infof("pod=%s/%s still not resized %s; template already at desired, awaiting controller rollout",
+					pr.pod.Namespace, pr.pod.Name, pr.age)
+			}
+		}
+		return
+	}
+	for _, pr := range cycle.pendingRollout {
+		glog.Infof("fallback: template updated; controller will recreate pod=%s/%s (not resized for %s)",
+			pr.pod.Namespace, pr.pod.Name, pr.age)
+		result.RecreateTriggered++
+		r.tracker.clear(pr.pod.UID)
+	}
 }
 
 func podPreconditions(pod *v1.Pod) *metav1.Preconditions {

@@ -932,10 +932,11 @@ func TestResizeRunningPods_Transient404(t *testing.T) {
 // limits fallback deletes in a single cycle.
 func TestResizeRunningPods_MaxPodsPerCycle(t *testing.T) {
 	res := cpuReq("100m")
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
 	// Pods already have desired spec but are Infeasible so the no-patch
 	// path classifies them and the fallback can fire.
-	podA := makePod("pod-a", v1.PodRunning, infeasibleConds(), res)
-	podB := makePod("pod-b", v1.PodRunning, infeasibleConds(), res)
+	podA := makePod("pod-a", v1.PodRunning, append([]v1.PodCondition{readyCond}, infeasibleConds()...), res)
+	podB := makePod("pod-b", v1.PodRunning, append([]v1.PodCondition{readyCond}, infeasibleConds()...), res)
 
 	deleteCount := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -1077,13 +1078,14 @@ func TestResizeRunningPods_AsyncClassification(t *testing.T) {
 func TestResizeRunningPods_PartialFailure_OneOfMany(t *testing.T) {
 	oldRes := cpuReq("50m")
 	newRes := cpuReq("100m")
+	readyCond := []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
 
 	// pod-a and pod-c still need a resize and will accept it in place.
-	podA := makePod("pod-a", v1.PodRunning, nil, oldRes)
-	podC := makePod("pod-c", v1.PodRunning, nil, oldRes)
+	podA := makePod("pod-a", v1.PodRunning, readyCond, oldRes)
+	podC := makePod("pod-c", v1.PodRunning, readyCond, oldRes)
 	// pod-b is already at the desired spec but stuck Infeasible from a prior
 	// cycle — it is the "one of many" that fails to resize within the period.
-	podB := makePod("pod-b", v1.PodRunning, infeasibleConds(), newRes)
+	podB := makePod("pod-b", v1.PodRunning, append(readyCond, infeasibleConds()...), newRes)
 
 	inProgress := func(name string) *v1.Pod {
 		p := makePod(name, v1.PodRunning, []v1.PodCondition{{
@@ -4223,17 +4225,30 @@ func TestResizeRunningPods_RollingDaemonSetFleetPreflight(t *testing.T) {
 				case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
 					w.Header().Set("Content-Type", "application/json")
 					w.Write(podListResponse(tc.pods))
-				case req.Method == "GET" && req.URL.Path == "/api/v1/nodes/node-a":
-					serveNodeFit(w, req, "4", "8Gi", nil)
-				case req.Method == "GET" && req.URL.Path == "/api/v1/nodes/node-b":
+				case req.Method == "GET" && req.URL.Path == "/api/v1/nodes":
 					if tc.nodeBErr {
 						w.WriteHeader(http.StatusInternalServerError)
 						return
 					}
-					serveNodeFit(w, req, tc.nodeBCPU, "8Gi", nil)
+					nodes := v1.NodeList{
+						TypeMeta: metav1.TypeMeta{Kind: "NodeList", APIVersion: "v1"},
+						Items: []v1.Node{
+							{
+								ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+								Status:     v1.NodeStatus{Allocatable: v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")}},
+							},
+							{
+								ObjectMeta: metav1.ObjectMeta{Name: "node-b"},
+								Status:     v1.NodeStatus{Allocatable: v1.ResourceList{v1.ResourceCPU: resource.MustParse(tc.nodeBCPU), v1.ResourceMemory: resource.MustParse("8Gi")}},
+							},
+						},
+					}
+					b, _ := json.Marshal(&nodes)
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(b)
 				case req.Method == "GET" && req.URL.Path == "/api/v1/pods":
 					w.Header().Set("Content-Type", "application/json")
-					w.Write(podListResponse(nil))
+					w.Write(podListResponse(tc.pods))
 				default:
 					w.WriteHeader(http.StatusNotFound)
 				}
@@ -4393,5 +4408,565 @@ func TestBuildResizePatch_IncludesIdentityMetadata(t *testing.T) {
 	res := rig.run(map[string]v1.ResourceRequirements{"main": cpuReq("200m")}, ResizeModeInPlaceOrRecreate, stdFallback, false)
 	if res.Transient != 1 || res.Rejected != 0 {
 		t.Errorf("Transient=%d Rejected=%d, want 1/0 (UID mismatch must be transient, not permanent rejection)", res.Transient, res.Rejected)
+	}
+}
+
+// TestResizeRunningPods_SingletonSurgeRestartPacing verifies Finding 1:
+// when a Deployment configured with replicas=1 temporarily has 2 live pods
+// (e.g. RollingUpdate maxSurge or scale-down from 2 to 1), restart-required
+// resizes are paced across both live pods rather than restarting both at once.
+func TestResizeRunningPods_SingletonSurgeRestartPacing(t *testing.T) {
+	oldRes := reqs(t, "100m", "128Mi")
+	newMem := reqs(t, "100m", "256Mi")
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
+	notReadyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionFalse}
+	memRestart := []v1.ContainerResizePolicy{{ResourceName: v1.ResourceMemory, RestartPolicy: v1.RestartContainer}}
+
+	makeSurgePod := func(name string, ready bool) v1.Pod {
+		cond := readyCond
+		if !ready {
+			cond = notReadyCond
+		}
+		p := makePod(name, v1.PodRunning, []v1.PodCondition{cond}, oldRes)
+		p.Spec.NodeName = "node-1"
+		p.Spec.Containers[0].ResizePolicy = memRestart
+		p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+		return p
+	}
+
+	for _, tc := range []struct {
+		name        string
+		pods        []v1.Pod
+		wantPatched int
+	}{
+		{"singleton surge: two Ready pods -> only one patched", []v1.Pod{makeSurgePod("old", true), makeSurgePod("surge", true)}, 1},
+		{"singleton surge: one Ready + one unready -> Ready pod waits", []v1.Pod{makeSurgePod("old", true), makeSurgePod("surge", false)}, 1},
+		{"genuine singleton: one pod -> patched normally", []v1.Pod{makeSurgePod("sole", true)}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var patched []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podListResponse(tc.pods))
+				case req.Method == "PATCH" && strings.HasSuffix(req.URL.Path, "/resize"):
+					name := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/api/v1/namespaces/test/pods/"), "/resize")
+					patched = append(patched, name)
+					p := makeSurgePod(name, true)
+					p.Spec.Containers[0].Resources = newMem
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podResponse(&p))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			rig := newResizeRig(t, server)
+			fake := &fakeResizeTarget{selector: rig.selector, namespace: "test", clientset: rig.client, replicas: 1}
+			r := &podResizer{resizeMode: ResizeModeInPlace, clock: clock.RealClock{}, clientset: rig.client, tracker: rig.tracker}
+			if _, err := r.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newMem}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(patched) != tc.wantPatched {
+				t.Errorf("patched = %v (len %d), want %d", patched, len(patched), tc.wantPatched)
+			}
+			// In the 1 Ready + 1 unready surge case, only the unready surge pod may be patched (its sibling "old" is Ready).
+			if tc.name == "singleton surge: one Ready + one unready -> Ready pod waits" && (len(patched) != 1 || patched[0] != "surge") {
+				t.Errorf("patched = %v, want [surge] (old Ready pod must wait while surge is unready)", patched)
+			}
+		})
+	}
+}
+
+// TestResizeRunningPods_RollingDaemonSetBatchedFleetScale verifies Finding 2:
+// RollingUpdate DaemonSet fleet preflight batches node and pod LISTs using
+// pagination so a 500-node fleet completes in a handful of API calls under
+// client-go's default rate limiter, and aborts on unfit nodes or list errors.
+func TestResizeRunningPods_RollingDaemonSetBatchedFleetScale(t *testing.T) {
+	const numNodes = 500
+	desired := cpuReq("2")
+	cur := cpuReq("100m")
+
+	buildFleet := func(lastNodeCPU string) ([]v1.Node, []v1.Pod) {
+		nodes := make([]v1.Node, numNodes)
+		pods := make([]v1.Pod, numNodes)
+		for i := 0; i < numNodes; i++ {
+			nodeName := fmt.Sprintf("node-%03d", i)
+			cpu := "4"
+			if i == numNodes-1 {
+				cpu = lastNodeCPU
+			}
+			nodes[i] = v1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+				Status: v1.NodeStatus{Allocatable: v1.ResourceList{
+					v1.ResourceCPU:    resource.MustParse(cpu),
+					v1.ResourceMemory: resource.MustParse("8Gi"),
+				}},
+			}
+			p := makePod(fmt.Sprintf("ds-%03d", i), v1.PodRunning, nil, cur)
+			p.Spec.NodeName = nodeName
+			p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", nil)}
+			pods[i] = p
+		}
+		return nodes, pods
+	}
+
+	for _, tc := range []struct {
+		name        string
+		lastNodeCPU string
+		failPage2   bool
+		wantPatch   int
+	}{
+		{"500 nodes all fit (paginated)", "4", false, 1},
+		{"unfit node at end of fleet blocks rollout", "1", false, 0},
+		{"paginated pod list error aborts rollout", "4", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes, pods := buildFleet(tc.lastNodeCPU)
+			apiCalls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				apiCalls++
+				switch {
+				case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podListResponse(pods))
+				case req.Method == "GET" && req.URL.Path == "/api/v1/nodes":
+					// Serve in two pages of 250 to exercise pagination.
+					var page []v1.Node
+					var next string
+					if req.URL.Query().Get("continue") == "" {
+						page = nodes[:250]
+						next = "p2"
+					} else {
+						page = nodes[250:]
+					}
+					b, _ := json.Marshal(&v1.NodeList{
+						TypeMeta: metav1.TypeMeta{Kind: "NodeList", APIVersion: "v1"},
+						ListMeta: metav1.ListMeta{Continue: next},
+						Items:    page,
+					})
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(b)
+				case req.Method == "GET" && req.URL.Path == "/api/v1/pods":
+					var page []v1.Pod
+					var next string
+					if req.URL.Query().Get("continue") == "" {
+						page = pods[:250]
+						next = "p2"
+					} else {
+						if tc.failPage2 {
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						page = pods[250:]
+					}
+					b, _ := json.Marshal(&v1.PodList{
+						TypeMeta: metav1.TypeMeta{Kind: "PodList", APIVersion: "v1"},
+						ListMeta: metav1.ListMeta{Continue: next},
+						Items:    page,
+					})
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(b)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			// Use default client-go rate limits (QPS=5, Burst=10) with a tight deadline.
+			cfg := &restclient.Config{Host: server.URL}
+			client := clientset.NewForConfigOrDie(cfg)
+			rig := &resizeRig{t: t, client: client, selector: labels.SelectorFromSet(labels.Set{"app": "test"}), tracker: newResizeTracker()}
+			rig.pastGrace("ds-000")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			patches := 0
+			fake := &fakeResizeTarget{
+				selector:  rig.selector,
+				namespace: "test",
+				clientset: client,
+				selfHeals: func(context.Context) bool { return true },
+				nodeBound: true,
+				patcher:   func(map[string]v1.ResourceRequirements) error { patches++; return nil },
+			}
+			r := &podResizer{
+				resizeMode:     ResizeModeInPlaceOrRecreate,
+				fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+				clock:          clock.RealClock{},
+				clientset:      client,
+				tracker:        rig.tracker,
+			}
+			if _, err := r.resizeRunningPods(ctx, fake, map[string]v1.ResourceRequirements{"main": desired}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if patches != tc.wantPatch {
+				t.Errorf("template patches = %d, want %d", patches, tc.wantPatch)
+			}
+			// 1 owned-pod LIST + 2 node pages + 2 pod pages = 5 API calls total (vs 1001).
+			if apiCalls > 6 {
+				t.Errorf("apiCalls = %d, want <= 6 (batched paginated snapshot)", apiCalls)
+			}
+		})
+	}
+}
+
+// TestResizeRunningPods_CrashLoopingRecoveryResize verifies Finding 3:
+// when all replicas of a RestartContainer workload are crash-looping (affected
+// managed container stopped in Waiting/CrashLoopBackOff), cpvpa allows one
+// recovery resize per cycle to break the deadlock, while still refusing to
+// interrupt a still-running restart-affected container.
+func TestResizeRunningPods_CrashLoopingRecoveryResize(t *testing.T) {
+	oldRes := reqs(t, "100m", "128Mi")
+	newMem := reqs(t, "100m", "256Mi")
+	memRestart := []v1.ContainerResizePolicy{{ResourceName: v1.ResourceMemory, RestartPolicy: v1.RestartContainer}}
+	notReady := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionFalse}
+
+	makeCrashing := func(name string) v1.Pod {
+		p := makePod(name, v1.PodRunning, []v1.PodCondition{notReady}, oldRes)
+		p.Spec.NodeName = "node-1"
+		p.Spec.Containers[0].ResizePolicy = memRestart
+		p.Status.ContainerStatuses = []v1.ContainerStatus{{
+			Name:         "main",
+			RestartCount: 4,
+			State:        v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		}}
+		return p
+	}
+
+	// Subcase A: two OOM-looping replicas -> 1 recovery resize patched per cycle.
+	t.Run("two crash-looping replicas allow one recovery resize", func(t *testing.T) {
+		pods := []v1.Pod{makeCrashing("pod-a"), makeCrashing("pod-b")}
+		var patched []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			switch {
+			case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+				w.Header().Set("Content-Type", "application/json")
+				w.Write(podListResponse(pods))
+			case req.Method == "PATCH" && strings.HasSuffix(req.URL.Path, "/resize"):
+				name := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/api/v1/namespaces/test/pods/"), "/resize")
+				patched = append(patched, name)
+				p := makeCrashing(name)
+				p.Spec.Containers[0].Resources = newMem
+				w.Header().Set("Content-Type", "application/json")
+				w.Write(podResponse(&p))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		rig := newResizeRig(t, server)
+		fake := &fakeResizeTarget{selector: rig.selector, namespace: "test", clientset: rig.client, replicas: 2}
+		r := &podResizer{resizeMode: ResizeModeInPlace, clock: clock.RealClock{}, clientset: rig.client, tracker: rig.tracker}
+		if _, err := r.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newMem}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(patched) != 1 || patched[0] != "pod-a" {
+			t.Errorf("patched = %v, want [pod-a]", patched)
+		}
+	})
+
+	// Subcase B: crash-looping managed app + running unmanaged sidecar -> still recovery resize.
+	t.Run("crashing managed app with running unmanaged sidecar", func(t *testing.T) {
+		podA := makeCrashing("pod-a")
+		podA.Spec.Containers = append(podA.Spec.Containers, v1.Container{Name: "sidecar", Resources: oldRes})
+		podA.Status.ContainerStatuses = append(podA.Status.ContainerStatuses, runningStatus("sidecar", &oldRes))
+		if !affectedManagedContainersStopped(&podA, map[string]v1.ResourceRequirements{"main": newMem}) {
+			t.Errorf("expected affectedManagedContainersStopped=true when only unmanaged sidecar is running")
+		}
+	})
+
+	// Subcase C: two managed containers where one restart-affected container is still running -> NOT recovery.
+	t.Run("second managed restart-affected container still running", func(t *testing.T) {
+		podA := makeCrashing("pod-a")
+		podA.Spec.Containers = append(podA.Spec.Containers, v1.Container{Name: "worker", Resources: oldRes, ResizePolicy: memRestart})
+		podA.Status.ContainerStatuses = append(podA.Status.ContainerStatuses, runningStatus("worker", &oldRes))
+		if affectedManagedContainersStopped(&podA, map[string]v1.ResourceRequirements{"main": newMem, "worker": newMem}) {
+			t.Errorf("expected affectedManagedContainersStopped=false when managed restart-affected worker is running")
+		}
+	})
+}
+
+// TestResizeRunningPods_TemplatePatchFailureConsumesBudget verifies Finding 4:
+// a failed template PATCH keeps the cycle disruption slot consumed and does
+// not retry template PATCHes for subsequent stuck pods in the same cycle.
+func TestResizeRunningPods_TemplatePatchFailureConsumesBudget(t *testing.T) {
+	desired := reqs(t, "100m", "256Mi")
+	oldRes := reqs(t, "100m", "128Mi")
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
+	memRestart := []v1.ContainerResizePolicy{{ResourceName: v1.ResourceMemory, RestartPolicy: v1.RestartContainer}}
+
+	podA := makePod("pod-a", v1.PodRunning, append([]v1.PodCondition{readyCond}, infeasibleConds()...), desired)
+	podA.Spec.NodeName = "node-1"
+	podA.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+	podB := makePod("pod-b", v1.PodRunning, append([]v1.PodCondition{readyCond}, infeasibleConds()...), desired)
+	podB.Spec.NodeName = "node-2"
+	podB.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+	podC := makePod("pod-c", v1.PodRunning, []v1.PodCondition{readyCond}, oldRes)
+	podC.Spec.NodeName = "node-3"
+	podC.Spec.Containers[0].ResizePolicy = memRestart
+	podC.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+	// Self-healing: pod-a and pod-b both past grace; template patch fails once (not retried for pod-b).
+	server := newPodListServer([]v1.Pod{podA, podB})
+	defer server.Close()
+	rig := newResizeRig(t, server)
+	rig.pastGrace("pod-a", "pod-b")
+	templateCalls := 0
+	fake := &fakeResizeTarget{
+		selector:  rig.selector,
+		namespace: "test",
+		clientset: rig.client,
+		selfHeals: func(context.Context) bool { return true },
+		patcher: func(map[string]v1.ResourceRequirements) error {
+			templateCalls++
+			return fmt.Errorf("500 lost response")
+		},
+		replicas: 2,
+	}
+	r := &podResizer{
+		resizeMode:     ResizeModeInPlaceOrRecreate,
+		fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+		clock:          clock.RealClock{},
+		clientset:      rig.client,
+		tracker:        rig.tracker,
+	}
+	res, err := r.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": desired})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if templateCalls != 1 || res.Errors != 1 {
+		t.Errorf("templateCalls=%d Errors=%d, want 1/1", templateCalls, res.Errors)
+	}
+
+	// Non-self-healing: failed template patch for pod-a consumes cycle.disrupted, blocking pod-c's restart resize.
+	resizeCalls := 0
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(podListResponse([]v1.Pod{podA, podC}))
+		case req.Method == "PATCH" && strings.HasSuffix(req.URL.Path, "/resize"):
+			resizeCalls++
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(podResponse(&podC))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server2.Close()
+	rig2 := newResizeRig(t, server2)
+	rig2.pastGrace("pod-a")
+	fake2 := &fakeResizeTarget{
+		selector:  rig2.selector,
+		namespace: "test",
+		clientset: rig2.client,
+		selfHeals: func(context.Context) bool { return false },
+		patcher:   func(map[string]v1.ResourceRequirements) error { return fmt.Errorf("500 lost response") },
+		replicas:  2,
+	}
+	r2 := &podResizer{
+		resizeMode:     ResizeModeInPlaceOrRecreate,
+		fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+		clock:          clock.RealClock{},
+		clientset:      rig2.client,
+		tracker:        rig2.tracker,
+	}
+	if _, err := r2.resizeRunningPods(context.Background(), fake2, map[string]v1.ResourceRequirements{"main": desired}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resizeCalls != 0 {
+		t.Errorf("resizeCalls = %d, want 0 (failed template patch must consume cycle disruption budget)", resizeCalls)
+	}
+}
+
+// TestResizeRunningPods_DirectFallbackChecksSiblingReadiness verifies
+// Finding 5: multi-replica bare ReplicaSets and OnDelete StatefulSets require
+// healthy siblings before direct eviction so consecutive polls cannot take down
+// the last available replica.
+func TestResizeRunningPods_DirectFallbackChecksSiblingReadiness(t *testing.T) {
+	desired := cpuReq("200m")
+	oldRes := cpuReq("100m")
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
+	notReadyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionFalse}
+	now := metav1.Now()
+
+	stuckPod := func() v1.Pod {
+		p := makePod("pod-a", v1.PodRunning, append([]v1.PodCondition{readyCond}, infeasibleConds()...), desired)
+		p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+		return p
+	}
+	siblingPending := makePod("pod-b", v1.PodPending, []v1.PodCondition{notReadyCond}, desired)
+	siblingTerminating := makePod("pod-b", v1.PodRunning, []v1.PodCondition{readyCond}, desired)
+	siblingTerminating.DeletionTimestamp = &now
+	siblingReady := makePod("pod-b", v1.PodRunning, []v1.PodCondition{readyCond}, desired)
+	siblingReady.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &desired)}
+
+	for _, tc := range []struct {
+		name        string
+		pods        []v1.Pod
+		wantEvicted int
+	}{
+		{"unready Pending sibling blocks eviction", []v1.Pod{stuckPod(), siblingPending}, 0},
+		{"terminating sibling blocks eviction", []v1.Pod{stuckPod(), siblingTerminating}, 0},
+		{"missing replacement replica blocks eviction", []v1.Pod{stuckPod()}, 0},
+		{"healthy Ready sibling allows eviction", []v1.Pod{stuckPod(), siblingReady}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evicted := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podListResponse(tc.pods))
+				case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/eviction"):
+					evicted++
+					w.WriteHeader(http.StatusCreated)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			rig := newResizeRig(t, server)
+			rig.pastGrace("pod-a")
+			fake := &fakeResizeTarget{
+				selector:  rig.selector,
+				namespace: "test",
+				clientset: rig.client,
+				selfHeals: func(context.Context) bool { return false },
+				replicas:  2,
+			}
+			r := &podResizer{
+				resizeMode:     ResizeModeInPlaceOrRecreate,
+				fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+				clock:          clock.RealClock{},
+				clientset:      rig.client,
+				tracker:        rig.tracker,
+			}
+			if _, err := r.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": desired}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if evicted != tc.wantEvicted {
+				t.Errorf("evicted = %d, want %d", evicted, tc.wantEvicted)
+			}
+		})
+	}
+}
+
+// TestResizeRunningPods_RolloutBlockedByPriorCycleRestart verifies Finding 6:
+// a workload-wide template rollout is deferred while a sibling pod still has
+// an unresolved Deferred restart-required resize from a previous cycle.
+func TestResizeRunningPods_RolloutBlockedByPriorCycleRestart(t *testing.T) {
+	desired := reqs(t, "100m", "256Mi")
+	oldRes := reqs(t, "100m", "128Mi")
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
+	memRestart := []v1.ContainerResizePolicy{{ResourceName: v1.ResourceMemory, RestartPolicy: v1.RestartContainer}}
+
+	podStuck := makePod("pod-a", v1.PodRunning, append([]v1.PodCondition{readyCond}, infeasibleConds()...), desired)
+	podStuck.Spec.NodeName = "node-1"
+	podStuck.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+	podDeferredRestart := makePod("pod-b", v1.PodRunning, append([]v1.PodCondition{readyCond}, deferredConds()...), desired)
+	podDeferredRestart.Spec.NodeName = "node-2"
+	podDeferredRestart.Spec.Containers[0].ResizePolicy = memRestart
+	podDeferredRestart.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+	server := newPodListServer([]v1.Pod{podStuck, podDeferredRestart})
+	defer server.Close()
+
+	rig := newResizeRig(t, server)
+	rig.pastGrace("pod-a")
+	templatePatches := 0
+	fake := &fakeResizeTarget{
+		selector:  rig.selector,
+		namespace: "test",
+		clientset: rig.client,
+		selfHeals: func(context.Context) bool { return true },
+		patcher:   func(map[string]v1.ResourceRequirements) error { templatePatches++; return nil },
+		replicas:  2,
+	}
+	r := &podResizer{
+		resizeMode:     ResizeModeInPlaceOrRecreate,
+		fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+		clock:          clock.RealClock{},
+		clientset:      rig.client,
+		tracker:        rig.tracker,
+	}
+	if _, err := r.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": desired}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if templatePatches != 0 {
+		t.Errorf("templatePatches = %d, want 0 (sibling pod-b has Deferred restart from prior cycle)", templatePatches)
+	}
+}
+
+// TestResizeRunningPods_SameCycleAdmissionConflictBlocksRollout verifies
+// Finding 7: even when the stuck pod appears BEFORE the sibling whose /resize
+// is mutated by an admission webhook in the same cycle, deferring the rollout
+// until after the pod loop prevents the workload-wide template PATCH.
+func TestResizeRunningPods_SameCycleAdmissionConflictBlocksRollout(t *testing.T) {
+	desired := cpuReq("200m")
+	oldRes := cpuReq("100m")
+	mutated := cpuReq("150m")
+
+	podStuck := makePod("pod-a", v1.PodRunning, infeasibleConds(), desired)
+	podStuck.Spec.NodeName = "node-1"
+	podStuck.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+	podMutated := makePod("pod-b", v1.PodRunning, nil, oldRes)
+	podMutated.Spec.NodeName = "node-2"
+	podMutated.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+			w.Header().Set("Content-Type", "application/json")
+			// Stuck pod-a listed BEFORE pod-b.
+			w.Write(podListResponse([]v1.Pod{podStuck, podMutated}))
+		case req.Method == "PATCH" && req.URL.Path == "/api/v1/namespaces/test/pods/pod-b/resize":
+			// Admission webhook rewrites 200m -> 150m.
+			resp := podMutated
+			resp.Spec.Containers = []v1.Container{{Name: "main", Resources: mutated}}
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(podResponse(&resp))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	rig := newResizeRig(t, server)
+	rig.pastGrace("pod-a")
+	templatePatches := 0
+	fake := &fakeResizeTarget{
+		selector:  rig.selector,
+		namespace: "test",
+		clientset: rig.client,
+		selfHeals: func(context.Context) bool { return true },
+		patcher:   func(map[string]v1.ResourceRequirements) error { templatePatches++; return nil },
+		replicas:  2,
+	}
+	r := &podResizer{
+		resizeMode:     ResizeModeInPlaceOrRecreate,
+		fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+		clock:          clock.RealClock{},
+		clientset:      rig.client,
+		tracker:        rig.tracker,
+	}
+	res, err := r.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": desired})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.ExternalConflict != 1 {
+		t.Errorf("ExternalConflict = %d, want 1", res.ExternalConflict)
+	}
+	if templatePatches != 0 {
+		t.Errorf("templatePatches = %d, want 0 (admission mutation on pod-b must block rollout even when pod-a came first)", templatePatches)
 	}
 }
