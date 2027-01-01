@@ -335,13 +335,15 @@ func controllerRef(kind, name string) metav1.OwnerReference {
 // ownedPod builds a Running pod controlled by the given ReplicaSet and labelled
 // so it matches the workload selector.
 func ownedPod(name, rsName string, container apiv1.Container, conds ...apiv1.PodCondition) apiv1.Pod {
+	ref := controllerRef("ReplicaSet", rsName)
+	ref.UID = targetUID(rsName)
 	return apiv1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            name,
 			Namespace:       testNamespace,
 			UID:             types.UID(name),
 			Labels:          map[string]string{"app": "test"},
-			OwnerReferences: []metav1.OwnerReference{controllerRef("ReplicaSet", rsName)},
+			OwnerReferences: []metav1.OwnerReference{ref},
 		},
 		Spec:   apiv1.PodSpec{Containers: []apiv1.Container{container}},
 		Status: apiv1.PodStatus{Phase: apiv1.PodRunning, Conditions: conds},
@@ -506,10 +508,19 @@ func (fc fakeCluster) handler(t *testing.T, rec *requestRecorder) http.HandlerFu
 				owner = controllerRef("Rollout", name)
 				owner.UID = "someone-else"
 			}
-			writeJSON(w, http.StatusOK, &appsv1.ReplicaSet{
-				TypeMeta:   metav1.TypeMeta{Kind: "ReplicaSet", APIVersion: "apps/v1"},
-				ObjectMeta: metav1.ObjectMeta{Name: rsName, Namespace: testNamespace, OwnerReferences: []metav1.OwnerReference{owner}},
-			})
+			rs := &appsv1.ReplicaSet{
+				TypeMeta: metav1.TypeMeta{Kind: "ReplicaSet", APIVersion: "apps/v1"},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            rsName,
+					Namespace:       testNamespace,
+					UID:             targetUID(rsName),
+					OwnerReferences: []metav1.OwnerReference{owner},
+				},
+			}
+			if dep, ok := fc.target.(*appsv1.Deployment); ok {
+				rs.Spec.Template = dep.Spec.Template
+			}
+			writeJSON(w, http.StatusOK, rs)
 			return
 		}
 
@@ -1162,5 +1173,104 @@ func TestPollAPIServer_DeploymentOwnershipByUID(t *testing.T) {
 	got := rec.resizedPodNames()
 	if len(got) != 1 || got[0] != "web-abc12-mine" {
 		t.Errorf("resized pods = %v, want [web-abc12-mine] (the foreign ReplicaSet's pod must be skipped)", got)
+	}
+}
+
+// TestPollAPIServer_ScaleDownToTemplateEvictsStuckPod verifies 1.1 end-to-end:
+// when a Deployment's template and active ReplicaSet already carry the desired
+// size (e.g. after scaling up in-place and scaling back down to base) and a pod
+// is stuck past grace, cpvpa evicts only the stuck pod without patching the
+// Deployment template or rolling healthy siblings.
+func TestPollAPIServer_ScaleDownToTemplateEvictsStuckPod(t *testing.T) {
+	// base 10m with no step -> desired is 10m, matching the Deployment template.
+	const baseConfig = `{"main":{"requests":{"cpu":{"base":"10m"}}}}`
+	replicas := int32(2)
+	dep := deployment("web", ctr("main", "10m"))
+	dep.Spec.Replicas = &replicas
+	dep.Generation = 1
+	dep.Status = appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 2, UpdatedReplicas: 2}
+
+	ready := apiv1.PodCondition{Type: apiv1.PodReady, Status: apiv1.ConditionTrue}
+	desiredRes := apiv1.ResourceRequirements{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("10m")}}
+	oldRes := apiv1.ResourceRequirements{Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("500m")}}
+
+	podOK := ownedPod("web-abc12-ok", "web-abc12", ctr("main", "10m"), ready)
+	podOK.Status.ContainerStatuses = []apiv1.ContainerStatus{{
+		Name: "main", State: apiv1.ContainerState{Running: &apiv1.ContainerStateRunning{}}, Resources: &desiredRes,
+	}}
+	podStuck := ownedPod("web-abc12-stuck", "web-abc12", ctr("main", "10m"), ready,
+		apiv1.PodCondition{Type: apiv1.PodResizePending, Status: apiv1.ConditionTrue, Reason: apiv1.PodReasonInfeasible})
+	podStuck.Status.ContainerStatuses = []apiv1.ContainerStatus{{
+		Name: "main", State: apiv1.ContainerState{Running: &apiv1.ContainerStateRunning{}}, Resources: &oldRes,
+	}}
+
+	cluster := fakeCluster{
+		cores:     []int{2},
+		target:    dep,
+		pods:      []apiv1.Pod{podOK, podStuck},
+		hasResize: true,
+	}
+	fallback := k8sclient.ResizeFallbackConfig{
+		GracePeriod:      5 * time.Minute,
+		MaxPodsPerCycle:  1,
+		DisruptionMethod: k8sclient.FallbackDisruptionEviction,
+	}
+	rec, err := runPoll(t, scenario{
+		cluster:  cluster,
+		mode:     k8sclient.ResizeModeInPlaceOrRecreate,
+		fallback: fallback,
+		config:   baseConfig,
+		cycles:   2,
+		advance:  6 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("pollAPIServer: %v", err)
+	}
+	if rec.templatePatched() {
+		t.Errorf("template was patched, want no template patch (template already at desired)")
+	}
+	if rec.evictionCount() != 1 {
+		t.Errorf("evictions = %d, want 1 (stuck pod must be evicted directly)", rec.evictionCount())
+	}
+}
+
+// TestPollAPIServer_UnknownContainerRejected verifies 1.5 end-to-end: a config
+// referencing a container name absent from the target template produces an
+// error and performs zero writes.
+func TestPollAPIServer_UnknownContainerRejected(t *testing.T) {
+	const typoConfig = `{"typo":{"requests":{"cpu":{"base":"20m"}}}}`
+	cluster := fakeCluster{
+		cores:     []int{2},
+		target:    deployment("web", ctr("main", "10m")),
+		pods:      []apiv1.Pod{ownedPod("web-abc12-a", "web-abc12", ctr("main", "10m"))},
+		hasResize: true,
+	}
+	rec, err := runPoll(t, scenario{cluster: cluster, mode: k8sclient.ResizeModeInPlace, config: typoConfig})
+	if err == nil || !strings.Contains(err.Error(), "typo") {
+		t.Fatalf("err = %v, want error naming unknown container \"typo\"", err)
+	}
+	if rec.resizePatchCount() != 0 || rec.templatePatched() {
+		t.Errorf("writes = resize:%d templatePatched:%v, want 0/false", rec.resizePatchCount(), rec.templatePatched())
+	}
+}
+
+// TestPollAPIServer_OwnedReplicaSetRejected verifies 1.11 end-to-end: targeting
+// a Deployment-owned ReplicaSet directly fails before any template or pod write.
+func TestPollAPIServer_OwnedReplicaSetRejected(t *testing.T) {
+	const baseConfig = `{"main":{"requests":{"cpu":{"base":"20m"}}}}`
+	rs := replicaset("web-abc12", ctr("main", "10m"))
+	rs.OwnerReferences = []metav1.OwnerReference{controllerRef("Deployment", "web")}
+	cluster := fakeCluster{
+		cores:     []int{2},
+		target:    rs,
+		pods:      []apiv1.Pod{ownedPod("web-abc12-a", "web-abc12", ctr("main", "10m"))},
+		hasResize: true,
+	}
+	rec, err := runPoll(t, scenario{cluster: cluster, mode: k8sclient.ResizeModeInPlace, config: baseConfig})
+	if err == nil || !strings.Contains(err.Error(), "Deployment/web") {
+		t.Fatalf("err = %v, want error naming Deployment/web", err)
+	}
+	if rec.resizePatchCount() != 0 || rec.templatePatched() {
+		t.Errorf("writes = resize:%d templatePatched:%v, want 0/false", rec.resizePatchCount(), rec.templatePatched())
 	}
 }

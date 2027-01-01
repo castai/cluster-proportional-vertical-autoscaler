@@ -26,6 +26,7 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -422,12 +423,34 @@ type fakeResizeTarget struct {
 	// templateAlreadyCurrent makes PatchTemplate report changed == false,
 	// simulating a workload template that already matches desired.
 	templateAlreadyCurrent bool
+	// replicas sets the desired replica count returned by DesiredReplicas.
+	replicas int32
+	// podRecreatesAtDesired simulates a Deployment whose template and pod RS
+	// already match desired with no rollout in progress (1.1 targeted eviction).
+	podRecreatesAtDesired bool
+	// validateContainers overrides ValidateManagedContainers if non-nil.
+	validateContainers func(desired map[string]v1.ResourceRequirements) error
 }
 
 func (f *fakeResizeTarget) NodeBound() bool { return f.nodeBound }
 
 func (f *fakeResizeTarget) RecreatesAtNewSize(ctx context.Context) (bool, error) {
 	return !f.recreatesOld, nil
+}
+
+func (f *fakeResizeTarget) DesiredReplicas(ctx context.Context) (int32, error) {
+	return f.replicas, nil
+}
+
+func (f *fakeResizeTarget) ValidateManagedContainers(ctx context.Context, desired map[string]v1.ResourceRequirements) error {
+	if f.validateContainers != nil {
+		return f.validateContainers(desired)
+	}
+	return nil
+}
+
+func (f *fakeResizeTarget) PodRecreatesAtDesired(ctx context.Context, pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool {
+	return f.podRecreatesAtDesired
 }
 
 func (f *fakeResizeTarget) OwnsPod(pod *v1.Pod) bool {
@@ -690,10 +713,11 @@ func TestResizeRunningPods_RepatchResetsGraceClock(t *testing.T) {
 // matches the desired resources we get AlreadyOK == pod count.
 func TestResizeRunningPods_AllAlreadyOK(t *testing.T) {
 	res := reqs(t, "100m", "128Mi")
-	pods := []v1.Pod{
-		makePod("pod-a", v1.PodRunning, nil, res),
-		makePod("pod-b", v1.PodRunning, nil, res),
-	}
+	podA := makePod("pod-a", v1.PodRunning, nil, res)
+	podA.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &res)}
+	podB := makePod("pod-b", v1.PodRunning, nil, res)
+	podB.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &res)}
+	pods := []v1.Pod{podA, podB}
 	server := newPodListServer(pods)
 	defer server.Close()
 	rig := newResizeRig(t, server)
@@ -1511,8 +1535,8 @@ func TestActuationState_NotRunning(t *testing.T) {
 		State:     v1.ContainerState{Waiting: &v1.ContainerStateWaiting{}},
 		Resources: nil,
 	}}
-	if got := actuationState(&pod, map[string]v1.ResourceRequirements{"main": res}); got != actuationConfirmed {
-		t.Errorf("actuationState = %d, want actuationConfirmed (not-running container is ignored)", got)
+	if got := actuationState(&pod, map[string]v1.ResourceRequirements{"main": res}); got != actuationPending {
+		t.Errorf("actuationState = %d, want actuationPending (not-running managed container must not vacuously confirm)", got)
 	}
 }
 
@@ -1524,8 +1548,14 @@ func TestActuationState_Unmanaged(t *testing.T) {
 		State:     v1.ContainerState{Running: &v1.ContainerStateRunning{}},
 		Resources: nil,
 	}}
+	// Managed container "main" has no status entry yet -> actuationPending.
+	if got := actuationState(&pod, map[string]v1.ResourceRequirements{"main": res}); got != actuationPending {
+		t.Errorf("actuationState (missing managed status) = %d, want actuationPending", got)
+	}
+	// Once "main" is running at desired, an unmanaged sidecar with nil resources is ignored.
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, runningStatus("main", &res))
 	if got := actuationState(&pod, map[string]v1.ResourceRequirements{"main": res}); got != actuationConfirmed {
-		t.Errorf("actuationState = %d, want actuationConfirmed (unmanaged container is ignored)", got)
+		t.Errorf("actuationState (managed confirmed + unmanaged nil) = %d, want actuationConfirmed", got)
 	}
 }
 
@@ -2152,7 +2182,7 @@ func TestResizeRunningPods_NodeBoundInfeasibleNotDisrupted(t *testing.T) {
 	desired := cpuReq("200m")
 	pod := makePod("ds-node-a", v1.PodRunning, infeasibleConds(), desired) // spec already at desired: no patch
 	pod.Spec.NodeName = "node-small"
-	res := cpuReq("200m")
+	res := cpuReq("100m") // still at old resources (unactuated)
 	pod.Status.ContainerStatuses = []v1.ContainerStatus{{
 		Name: "main", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}, Resources: &res,
 	}}
@@ -2200,7 +2230,7 @@ func TestResizeRunningPods_NodeBoundSelfHealingNoTemplatePatch(t *testing.T) {
 	desired := cpuReq("200m")
 	pod := makePod("ds-node-a", v1.PodRunning, infeasibleConds(), desired)
 	pod.Spec.NodeName = "node-small"
-	res := cpuReq("200m")
+	res := cpuReq("100m") // still at old resources (unactuated)
 	pod.Status.ContainerStatuses = []v1.ContainerStatus{{
 		Name: "main", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}, Resources: &res,
 	}}
@@ -2231,7 +2261,7 @@ func TestResizeRunningPods_NodeBoundActuationErrorStillEvicted(t *testing.T) {
 	errConds := []v1.PodCondition{{Type: v1.PodResizeInProgress, Status: v1.ConditionTrue, Reason: v1.PodReasonError}}
 	pod := makePod("ds-node-a", v1.PodRunning, errConds, desired)
 	pod.Spec.NodeName = "node-ok"
-	res := cpuReq("200m")
+	res := cpuReq("100m") // still at old resources (unactuated)
 	pod.Status.ContainerStatuses = []v1.ContainerStatus{{
 		Name: "main", State: v1.ContainerState{Running: &v1.ContainerStateRunning{}}, Resources: &res,
 	}}
@@ -2572,8 +2602,9 @@ func TestResizeRunningPods_InPlaceNeverDisrupts(t *testing.T) {
 // pod the kubelet already reported as not fitting keeps the fallback clock
 // when no value went down (the resize got no easier), so a flapping target
 // cannot postpone the fallback forever; any decrease restarts the clock.
-// The no-signal case (pod not Deferred/Infeasible) is
-// TestResizeRunningPods_RepatchResetsGraceClock.
+// No fallback fires on the same cycle as the fresh PATCH (kubelet has not
+// observed it yet); on the next cycle with persistent failure, a kept clock
+// disrupts immediately while a restarted clock waits for a new grace period.
 func TestResizeRunningPods_RepatchGraceClockOnStuckPod(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -2584,7 +2615,7 @@ func TestResizeRunningPods_RepatchGraceClockOnStuckPod(t *testing.T) {
 	}{
 		{"infeasible, target rises", infeasibleConds(), cpuReq("300m"), true, 1},
 		{"deferred, target rises", deferredConds(), cpuReq("300m"), true, 1},
-		{"infeasible, target falls", infeasibleConds(), cpuReq("100m"), false, 0},
+		{"infeasible, target falls", infeasibleConds(), cpuReq("150m"), false, 0},
 		{"infeasible, cpu rises but limit falls", infeasibleConds(), v1.ResourceRequirements{
 			Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("300m")},
 			Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("400m")},
@@ -2606,19 +2637,31 @@ func TestResizeRunningPods_RepatchGraceClockOnStuckPod(t *testing.T) {
 			seeded := rig.tracker.notResizedSince[types.UID("pod-a")]
 			fallback := ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionDelete}
 
+			// Cycle 1: PATCH /resize accepted; never disrupt on the same cycle.
 			rig.run(map[string]v1.ResourceRequirements{"main": tc.next}, ResizeModeInPlaceOrRecreate, fallback, false)
 			if patches != 1 {
-				t.Fatalf("/resize patches = %d, want 1", patches)
+				t.Fatalf("cycle 1: /resize patches = %d, want 1", patches)
 			}
-			if disruptions != tc.wantDisrupted {
-				t.Errorf("disruptions = %d, want %d", disruptions, tc.wantDisrupted)
+			if disruptions != 0 {
+				t.Fatalf("cycle 1: disruptions = %d, want 0 (must not fall back on the same cycle as PATCH)", disruptions)
 			}
 			if tc.wantKept {
-				return // the pod was recreated, which clears its tracker entry
+				if got := rig.tracker.notResizedSince[types.UID("pod-a")]; !got.Equal(seeded) {
+					t.Errorf("cycle 1: grace clock = %v, want preserved %v", got, seeded)
+				}
+			} else {
+				got, tracked := rig.tracker.notResizedSince[types.UID("pod-a")]
+				if !tracked || !got.After(seeded) {
+					t.Errorf("cycle 1: grace clock = (%v, tracked=%v), want restarted after %v", got, tracked, seeded)
+				}
 			}
-			got, tracked := rig.tracker.notResizedSince[types.UID("pod-a")]
-			if !tracked || !got.After(seeded) {
-				t.Errorf("grace clock = (%v, tracked=%v), want restarted after %v", got, tracked, seeded)
+
+			// Cycle 2: pod spec now reflects patched resources; kubelet still reports failure.
+			pod.Spec.Containers[0].Resources.Requests = mergeResourceList(pod.Spec.Containers[0].Resources.Requests, tc.next.Requests)
+			pod.Spec.Containers[0].Resources.Limits = mergeResourceList(pod.Spec.Containers[0].Resources.Limits, tc.next.Limits)
+			rig.run(map[string]v1.ResourceRequirements{"main": tc.next}, ResizeModeInPlaceOrRecreate, fallback, false)
+			if disruptions != tc.wantDisrupted {
+				t.Errorf("cycle 2: disruptions = %d, want %d", disruptions, tc.wantDisrupted)
 			}
 		})
 	}
@@ -3401,5 +3444,396 @@ func TestResizeRunningPods_UnschedulablePodSurfaced(t *testing.T) {
 				t.Errorf("patches = %d, want %d", patches, tc.wantPatches*3)
 			}
 		})
+	}
+}
+
+// TestResizeRunningPods_SidecarConditionIgnored verifies that a pod-wide
+// PodResizePending/PodResizeInProgress condition does not trigger fallback when
+// every container cpvpa manages is already actuated at the desired resources
+// (the condition belongs to an unmanaged sidecar).
+func TestResizeRunningPods_SidecarConditionIgnored(t *testing.T) {
+	mainRes := cpuReq("100m")
+	for _, tc := range []struct {
+		name  string
+		conds []v1.PodCondition
+	}{
+		{"deferred", deferredConds()},
+		{"infeasible", infeasibleConds()},
+		{"in-progress", inProgressConds()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := makePod("pod-a", v1.PodRunning, tc.conds, mainRes)
+			pod.Spec.NodeName = "node-1"
+			pod.Spec.Containers = append(pod.Spec.Containers, v1.Container{Name: "sidecar", Resources: cpuReq("3")})
+			sidecarActual := cpuReq("1")
+			pod.Status.ContainerStatuses = []v1.ContainerStatus{
+				runningStatus("main", &mainRes),
+				runningStatus("sidecar", &sidecarActual),
+			}
+
+			var patches, disruptions int
+			server := recordingPodServer(&pod, &patches, &disruptions)
+			defer server.Close()
+
+			rig := newResizeRig(t, server)
+			rig.pastGrace("pod-a")
+			fallback := ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionDelete}
+
+			res := rig.run(map[string]v1.ResourceRequirements{"main": mainRes}, ResizeModeInPlaceOrRecreate, fallback, false)
+			if res.AlreadyOK != 1 || res.Evicted != 0 || disruptions != 0 {
+				t.Errorf("AlreadyOK=%d Evicted=%d disruptions=%d, want 1/0/0 (sidecar condition must not disrupt)", res.AlreadyOK, res.Evicted, disruptions)
+			}
+		})
+	}
+}
+
+// TestResizeRunningPods_StaleConditionGenerationIgnored verifies that
+// PodResizePending/InProgress conditions carrying an ObservedGeneration older
+// than pod.Generation are ignored rather than driving fallback.
+func TestResizeRunningPods_StaleConditionGenerationIgnored(t *testing.T) {
+	desired := cpuReq("200m")
+	oldRes := cpuReq("100m")
+	pod := makePod("pod-a", v1.PodRunning, []v1.PodCondition{{
+		Type:               v1.PodResizePending,
+		Status:             v1.ConditionTrue,
+		Reason:             v1.PodReasonDeferred,
+		ObservedGeneration: 7,
+	}}, desired)
+	pod.Generation = 8
+	pod.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+	if got := classifyResize(&pod); got != resizeStatusOK {
+		t.Errorf("classifyResize(stale gen 7 < pod gen 8) = %v, want OK", got)
+	}
+
+	// Once kubelet observes generation 8, the condition applies normally.
+	pod.Status.Conditions[0].ObservedGeneration = 8
+	if got := classifyResize(&pod); got != resizeStatusDeferred {
+		t.Errorf("classifyResize(gen 8 == pod gen 8) = %v, want Deferred", got)
+	}
+}
+
+// TestResizeRunningPods_RestartContainerPacedAcrossReplicas verifies that when
+// a container declares resizePolicy=RestartContainer on a changed resource,
+// cpvpa patches at most one replica at a time on multi-replica workloads and
+// waits until the first replica finishes restarting and is Ready + actuated
+// before patching the second. Non-restarting resource changes are not delayed.
+func TestResizeRunningPods_RestartContainerPacedAcrossReplicas(t *testing.T) {
+	oldRes := reqs(t, "100m", "128Mi")
+	newMem := reqs(t, "100m", "256Mi")
+	newCPUOnly := reqs(t, "200m", "128Mi")
+
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
+	notReadyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionFalse}
+	memRestartPolicy := []v1.ContainerResizePolicy{
+		{ResourceName: v1.ResourceCPU, RestartPolicy: v1.NotRequired},
+		{ResourceName: v1.ResourceMemory, RestartPolicy: v1.RestartContainer},
+	}
+
+	makeReadyPod := func(name string) v1.Pod {
+		p := makePod(name, v1.PodRunning, []v1.PodCondition{readyCond}, oldRes)
+		p.Spec.NodeName = "node-1"
+		p.Spec.Containers[0].ResizePolicy = memRestartPolicy
+		p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+		return p
+	}
+
+	pods := []v1.Pod{makeReadyPod("pod-1"), makeReadyPod("pod-2")}
+	var patched []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(podListResponse(pods))
+		case req.Method == "PATCH" && strings.HasSuffix(req.URL.Path, "/resize"):
+			name := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/api/v1/namespaces/test/pods/"), "/resize")
+			patched = append(patched, name)
+			for i := range pods {
+				if pods[i].Name == name {
+					// Simulate API server accepting the spec update; status stays old until kubelet acts.
+					var p struct {
+						Spec struct {
+							Containers []struct {
+								Name      string                  `json:"name"`
+								Resources v1.ResourceRequirements `json:"resources"`
+							} `json:"containers"`
+						} `json:"spec"`
+					}
+					_ = json.NewDecoder(req.Body).Decode(&p)
+					if len(p.Spec.Containers) > 0 {
+						pods[i].Spec.Containers[0].Resources = p.Spec.Containers[0].Resources
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podResponse(&pods[i]))
+					return
+				}
+			}
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	rig := newResizeRig(t, server)
+	fake := &fakeResizeTarget{
+		selector:  rig.selector,
+		namespace: "test",
+		clientset: rig.client,
+		replicas:  2,
+	}
+	resizer := &podResizer{
+		resizeMode: ResizeModeInPlace,
+		clock:      clock.RealClock{},
+		clientset:  rig.client,
+		tracker:    rig.tracker,
+	}
+
+	// Cycle 1: memory changes (RestartContainer) -> only pod-1 is patched.
+	_, err := resizer.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newMem})
+	if err != nil {
+		t.Fatalf("cycle 1: %v", err)
+	}
+	if len(patched) != 1 || patched[0] != "pod-1" {
+		t.Fatalf("cycle 1 patched = %v, want [pod-1]", patched)
+	}
+
+	// Cycle 2: pod-1 is still Ready with old status (actuationMismatch) -> pod-2 must wait.
+	_, _ = resizer.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newMem})
+	if len(patched) != 1 {
+		t.Fatalf("cycle 2 (pod-1 not yet actuated): patched = %v, want still [pod-1]", patched)
+	}
+
+	// Cycle 3: pod-1 is restarting (NotReady) -> pod-2 must wait.
+	pods[0].Status.Conditions = []v1.PodCondition{notReadyCond}
+	_, _ = resizer.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newMem})
+	if len(patched) != 1 {
+		t.Fatalf("cycle 3 (pod-1 NotReady): patched = %v, want still [pod-1]", patched)
+	}
+
+	// Cycle 4: pod-1 is Ready again and actuated at newMem -> pod-2 is now patched.
+	pods[0].Status.Conditions = []v1.PodCondition{readyCond}
+	pods[0].Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &newMem)}
+	_, _ = resizer.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newMem})
+	if len(patched) != 2 || patched[1] != "pod-2" {
+		t.Fatalf("cycle 4 (pod-1 recovered): patched = %v, want [pod-1 pod-2]", patched)
+	}
+
+	// CPU-only change under memory RestartContainer policy: not restarting, both patched in 1 cycle.
+	pods = []v1.Pod{makeReadyPod("pod-a"), makeReadyPod("pod-b")}
+	patched = nil
+	_, err = resizer.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newCPUOnly})
+	if err != nil {
+		t.Fatalf("cpu-only cycle: %v", err)
+	}
+	if len(patched) != 2 {
+		t.Errorf("cpu-only change patched %d pods, want 2 (CPU policy is NotRequired)", len(patched))
+	}
+
+	// If pod-1's restart-required resize is Infeasible (kubelet refused it and
+	// will not spontaneously restart it) while pod-1 remains Ready, pod-2 on a
+	// roomier node must still be allowed to resize.
+	pod1Infeasible := makeReadyPod("pod-inf-1")
+	pod1Infeasible.Spec.Containers[0].Resources = newMem
+	pod1Infeasible.Status.Conditions = append([]v1.PodCondition{readyCond}, infeasibleConds()...)
+	pod2Roomy := makeReadyPod("pod-inf-2")
+	pods = []v1.Pod{pod1Infeasible, pod2Roomy}
+	patched = nil
+	_, err = resizer.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newMem})
+	if err != nil {
+		t.Fatalf("infeasible sibling cycle: %v", err)
+	}
+	if len(patched) != 1 || patched[0] != "pod-inf-2" {
+		t.Errorf("infeasible sibling cycle patched = %v, want [pod-inf-2]", patched)
+	}
+}
+
+// TestResizeRunningPods_TargetedEvictionWhenTemplateMatches verifies 1.1:
+// when a self-healing Deployment's template and the stuck pod's own ReplicaSet
+// already carry the desired size (e.g. after scaling up in-place and back down
+// to base), cpvpa evicts only the stuck pod via EvictV1 (with UID/RV
+// preconditions) instead of wedging in RecreateStuck or patching the template.
+func TestResizeRunningPods_TargetedEvictionWhenTemplateMatches(t *testing.T) {
+	desired := reqs(t, "250m", "128Mi")
+	oldActual := reqs(t, "1", "1Gi")
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
+
+	podA := makePod("pod-a", v1.PodRunning, []v1.PodCondition{readyCond}, desired)
+	podA.ResourceVersion = "101"
+	podA.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &desired)}
+
+	podB := makePod("pod-b", v1.PodRunning, append([]v1.PodCondition{readyCond}, infeasibleConds()...), desired)
+	podB.ResourceVersion = "202"
+	podB.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldActual)}
+
+	var evicted []string
+	var gotEviction policyv1.Eviction
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(podListResponse([]v1.Pod{podA, podB}))
+		case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/eviction"):
+			name := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/api/v1/namespaces/test/pods/"), "/eviction")
+			evicted = append(evicted, name)
+			_ = json.NewDecoder(req.Body).Decode(&gotEviction)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	rig := newResizeRig(t, server)
+	rig.pastGrace("pod-b")
+	templatePatches := 0
+	fake := &fakeResizeTarget{
+		selector:               rig.selector,
+		namespace:              "test",
+		clientset:              rig.client,
+		selfHeals:              func(ctx context.Context) bool { return true },
+		patcher:                func(map[string]v1.ResourceRequirements) error { templatePatches++; return nil },
+		templateAlreadyCurrent: true,
+		podRecreatesAtDesired:  true,
+		replicas:               2,
+	}
+	resizer := &podResizer{
+		resizeMode:     ResizeModeInPlaceOrRecreate,
+		fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+		clock:          clock.RealClock{},
+		clientset:      rig.client,
+		tracker:        rig.tracker,
+	}
+
+	result, err := resizer.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": desired})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if templatePatches != 0 {
+		t.Errorf("templatePatches = %d, want 0", templatePatches)
+	}
+	if result.Evicted != 1 || len(evicted) != 1 || evicted[0] != "pod-b" {
+		t.Fatalf("Evicted=%d evicted=%v, want 1/[pod-b]", result.Evicted, evicted)
+	}
+	if gotEviction.DeleteOptions == nil || gotEviction.DeleteOptions.Preconditions == nil {
+		t.Fatalf("eviction missing DeleteOptions.Preconditions: %+v", gotEviction.DeleteOptions)
+	}
+	if p := gotEviction.DeleteOptions.Preconditions; p.UID == nil || *p.UID != "pod-b" || p.ResourceVersion == nil || *p.ResourceVersion != "202" {
+		t.Errorf("eviction preconditions = %+v, want UID=pod-b RV=202", p)
+	}
+}
+
+// TestResizeRunningPods_ConflictBlocksRollout verifies 2.6: when a sibling pod
+// is yielded to another resizer (e.g. VPA), a workload-wide template rollout
+// is skipped regardless of pod list order so the yielded pod is not replaced.
+func TestResizeRunningPods_ConflictBlocksRollout(t *testing.T) {
+	desired := cpuReq("200m")
+	vpaCPU := cpuReq("300m")
+	oldActual := cpuReq("100m")
+
+	makeYielded := func() v1.Pod {
+		p := makePod("pod-vpa", v1.PodRunning, nil, vpaCPU)
+		p.Spec.NodeName = "node-1"
+		p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &vpaCPU)}
+		p.ManagedFields = []metav1.ManagedFieldsEntry{{
+			Manager:     "vpa-updater",
+			Subresource: "resize",
+			FieldsV1:    &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:containers":{"k:{\"name\":\"main\"}":{"f:resources":{"f:requests":{"f:cpu":{}}}}}}}`)},
+		}}
+		return p
+	}
+	makeStuck := func() v1.Pod {
+		p := makePod("pod-stuck", v1.PodRunning, infeasibleConds(), desired)
+		p.Spec.NodeName = "node-2"
+		p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldActual)}
+		return p
+	}
+
+	for _, tc := range []struct {
+		name string
+		pods []v1.Pod
+	}{
+		{"yielded first", []v1.Pod{makeYielded(), makeStuck()}},
+		{"stuck first", []v1.Pod{makeStuck(), makeYielded()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newPodListServer(tc.pods)
+			defer server.Close()
+			rig := newResizeRig(t, server)
+			rig.pastGrace("pod-stuck")
+
+			templatePatches := 0
+			fake := &fakeResizeTarget{
+				selector:  rig.selector,
+				namespace: "test",
+				clientset: rig.client,
+				selfHeals: func(ctx context.Context) bool { return true },
+				patcher:   func(map[string]v1.ResourceRequirements) error { templatePatches++; return nil },
+			}
+			resizer := &podResizer{
+				resizeMode:     ResizeModeInPlaceOrRecreate,
+				fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+				clock:          clock.RealClock{},
+				clientset:      rig.client,
+				tracker:        rig.tracker,
+				onConflict:     ConflictYield,
+			}
+
+			res, err := resizer.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": desired})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if templatePatches != 0 || res.RecreateTriggered != 0 {
+				t.Errorf("templatePatches=%d RecreateTriggered=%d, want 0/0 (yielded sibling must block rollout)", templatePatches, res.RecreateTriggered)
+			}
+			if res.ExternalConflict != 1 {
+				t.Errorf("ExternalConflict = %d, want 1", res.ExternalConflict)
+			}
+		})
+	}
+}
+
+// TestResizeRunningPods_DisruptionPreconditionConflict verifies 1.10: a 409
+// Conflict from a failed UID/RV precondition on fallback eviction is counted as
+// Transient (not Errors) and keeps the pod tracked for the next poll.
+func TestResizeRunningPods_DisruptionPreconditionConflict(t *testing.T) {
+	desired := cpuReq("200m")
+	oldActual := cpuReq("100m")
+	pod := makePod("pod-a", v1.PodRunning, infeasibleConds(), desired)
+	pod.ResourceVersion = "42"
+	pod.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldActual)}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(podListResponse([]v1.Pod{pod}))
+		case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/eviction"):
+			st := metav1.Status{
+				TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+				Status:   metav1.StatusFailure,
+				Reason:   metav1.StatusReasonConflict,
+				Code:     http.StatusConflict,
+				Message:  "Precondition failed: UID mismatch",
+			}
+			b, _ := json.Marshal(st)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			w.Write(b)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	rig := newResizeRig(t, server)
+	rig.pastGrace("pod-a")
+	fallback := ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction}
+	res := rig.run(map[string]v1.ResourceRequirements{"main": desired}, ResizeModeInPlaceOrRecreate, fallback, false)
+	if res.Transient != 1 || res.Errors != 0 || res.Evicted != 0 {
+		t.Errorf("Transient=%d Errors=%d Evicted=%d, want 1/0/0", res.Transient, res.Errors, res.Evicted)
+	}
+	if _, ok := rig.tracker.notResizedSince[types.UID("pod-a")]; !ok {
+		t.Errorf("tracker entry should be retained after precondition conflict")
 	}
 }

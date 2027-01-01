@@ -154,6 +154,15 @@ type resizeTarget interface {
 	// recreated from the current template (false for a paused Deployment or
 	// a partitioned StatefulSet).
 	RecreatesAtNewSize(ctx context.Context) (bool, error)
+	// DesiredReplicas returns the target's desired replica count (0 when
+	// unknown or for DaemonSets).
+	DesiredReplicas(ctx context.Context) (int32, error)
+	// ValidateManagedContainers checks that every container configured in
+	// desired exists in the target's pod template.
+	ValidateManagedContainers(ctx context.Context, desired map[string]v1.ResourceRequirements) error
+	// PodRecreatesAtDesired reports whether directly evicting pod will
+	// recreate it at desired without a workload-wide template rollout.
+	PodRecreatesAtDesired(ctx context.Context, pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool
 }
 
 // targetTraits are the per-target facts the fallback needs.
@@ -164,6 +173,13 @@ type targetTraits struct {
 	// Deferred/Infeasible. A rollout would replace that pod too, with a
 	// replacement that can't fit its node, so it must not be triggered.
 	someDoNotFit bool
+	// hasProtectedConflict: at least one owned pod is yielded to another
+	// manager or admission webhook, so a workload-wide rollout must not
+	// replace it.
+	hasProtectedConflict bool
+	// effectiveReplicas is the desired replica count used for pacing
+	// disruptive actions (RestartContainer resizes and targeted evictions).
+	effectiveReplicas int32
 }
 
 // podResizer orchestrates in-place pod resizing and recreation fallback.
@@ -206,6 +222,10 @@ type resizeResult struct {
 func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget, desired map[string]v1.ResourceRequirements) (resizeResult, error) {
 	var result resizeResult
 
+	if err := target.ValidateManagedContainers(ctx, desired); err != nil {
+		return result, err
+	}
+
 	pods, err := target.GetOwnedPods(ctx)
 	if err != nil {
 		return result, fmt.Errorf("get owned pods: %w", err)
@@ -213,6 +233,7 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 
 	result.TargetPods = len(pods)
 	evictedThisCycle := 0
+	restartedThisCycle := 0
 	now := r.clock.Now()
 
 	selfHealing := false
@@ -222,7 +243,21 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 			return result, fmt.Errorf("self-heal check: %w", err)
 		}
 	}
-	traits := targetTraits{nodeBound: target.NodeBound(), recreatesNew: true}
+	desiredReplicas, err := target.DesiredReplicas(ctx)
+	if err != nil {
+		return result, fmt.Errorf("desired replicas check: %w", err)
+	}
+	effectiveReplicas := desiredReplicas
+	if effectiveReplicas == 0 {
+		effectiveReplicas = int32(len(pods))
+	}
+	desiredKey := resourcesKey(desired)
+
+	traits := targetTraits{
+		nodeBound:         target.NodeBound(),
+		recreatesNew:      true,
+		effectiveReplicas: effectiveReplicas,
+	}
 	if r.resizeMode == ResizeModeInPlaceOrRecreate {
 		traits.recreatesNew, err = target.RecreatesAtNewSize(ctx)
 		if err != nil {
@@ -236,8 +271,15 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 				}
 			}
 		}
+		if selfHealing {
+			for i := range pods {
+				if r.hasProtectedConflict(&pods[i], desired, desiredKey) {
+					traits.hasProtectedConflict = true
+					break
+				}
+			}
+		}
 	}
-	desiredKey := resourcesKey(desired)
 
 	templatePatched := false
 	ensureTemplate := func() (bool, error) {
@@ -284,6 +326,13 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 			continue
 		}
 
+		// Skip an older-revision pod that does not have any container managed
+		// by cpvpa (e.g. mid-rollout after a container rename): never count it
+		// as AlreadyOK or disrupt it.
+		if !hasManagedContainer(pod, desired) {
+			continue
+		}
+
 		patchBody, needsPatch := buildResizePatch(pod, desired)
 		// A pod the scheduler can't place (e.g. a replacement after a
 		// fallback recreation) has nothing running to confirm, so it would
@@ -299,17 +348,25 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 			}
 		}
 		if !needsPatch {
-			if status := classifyResize(pod); status == resizeStatusOK {
-				switch actuationState(pod, desired) {
-				case actuationConfirmed:
-					result.AlreadyOK++
-					r.tracker.clear(pod.UID)
+			act := actuationState(pod, desired)
+			status := classifyResize(pod)
+			if act == actuationConfirmed {
+				// All managed containers are running and actuated at desired.
+				// Any pod-wide PodResizePending/PodResizeInProgress condition
+				// belongs to an unmanaged container (e.g. a sidecar) and must
+				// not trigger fallback.
+				result.AlreadyOK++
+				r.tracker.clear(pod.UID)
+			} else if status != resizeStatusOK {
+				r.accountNotResized(ctx, target, pods, pod, status, now, selfHealing, desired, traits, ensureTemplate, &evictedThisCycle, &result)
+			} else {
+				switch act {
 				case actuationMismatch:
 					result.ActuationLag++
 					firstSeen := r.tracker.markNotResized(pod.UID, now)
 					age := now.Sub(firstSeen)
 					glog.V(2).Infof("pod=%s/%s actuation mismatch (not resized for %s)", pod.Namespace, pod.Name, age)
-					r.maybeFallbackEvict(ctx, pod, now, age, selfHealing, resizeStatusOK, desired, traits, ensureTemplate, &evictedThisCycle, &result)
+					r.maybeFallbackEvict(ctx, target, pods, pod, now, age, selfHealing, resizeStatusOK, desired, traits, ensureTemplate, &evictedThisCycle, &result)
 				case actuationUnknown:
 					// A running container with nil status.resources: the node's
 					// kubelet has no in-place support, so it cannot confirm
@@ -320,9 +377,12 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 					// size, same kind of node) again, every grace period.
 					result.ActuationUnknown++
 					r.tracker.clear(pod.UID)
+				case actuationPending:
+					// A managed container is not currently running (Waiting /
+					// Terminated / status absent): do not vacuously confirm
+					// convergence or clear unresolved mismatch history.
+					result.WaitingToStart++
 				}
-			} else {
-				r.accountNotResized(ctx, pod, status, now, selfHealing, desired, traits, ensureTemplate, &evictedThisCycle, &result)
 			}
 			continue
 		}
@@ -341,12 +401,24 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 		// so InPlaceOrRecreate can converge it via recreation, which does not
 		// depend on in-place support.
 		if reason, rejected := r.tracker.rejection(pod.UID, desiredKey); rejected {
-			r.noteRejection(ctx, pod, reason, "", now, selfHealing, desired, traits, ensureTemplate, &evictedThisCycle, &result)
+			r.noteRejection(ctx, target, pods, pod, reason, "", now, selfHealing, desired, traits, ensureTemplate, &evictedThisCycle, &result)
 			continue
 		}
 		if reason, rejected := precheckResize(pod, desired); rejected {
-			r.noteRejection(ctx, pod, reason, "", now, selfHealing, desired, traits, ensureTemplate, &evictedThisCycle, &result)
+			r.noteRejection(ctx, target, pods, pod, reason, "", now, selfHealing, desired, traits, ensureTemplate, &evictedThisCycle, &result)
 			continue
+		}
+
+		// Pace resizes that require a container restart (resizePolicy:
+		// RestartContainer) across multi-replica workloads so all replicas
+		// are never restarted simultaneously (pods/resize does not check PDBs).
+		restartRequired := needsContainerRestart(pod, desired)
+		if restartRequired && traits.effectiveReplicas >= 2 {
+			if restartedThisCycle >= 1 || !canDisruptPod(pod, pods, traits.effectiveReplicas, desired) {
+				glog.V(2).Infof("deferring restart-required /resize for pod=%s/%s until siblings are ready",
+					pod.Namespace, pod.Name)
+				continue
+			}
 		}
 
 		if r.dryRun {
@@ -375,7 +447,7 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 				// the node. Unrecognized causes are re-checked when the
 				// desired values change, like other desired-dependent ones.
 				reason, cause := rejectionReasonFromError(patchErr)
-				r.noteRejection(ctx, pod, reason, cause, now, selfHealing, desired, traits, ensureTemplate, &evictedThisCycle, &result)
+				r.noteRejection(ctx, target, pods, pod, reason, cause, now, selfHealing, desired, traits, ensureTemplate, &evictedThisCycle, &result)
 				continue
 			}
 			result.Errors++
@@ -384,6 +456,9 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 			continue
 		} else {
 			result.Applied++
+			if restartRequired {
+				restartedThisCycle++
+			}
 			r.tracker.finishTakeBack(updated.UID)
 			// The API server accepted the PATCH, but an admission webhook can
 			// still have changed the values. Re-sending would be mutated the
@@ -391,6 +466,7 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 			if _, stillDiffers := buildResizePatch(updated, desired); stillDiffers {
 				r.tracker.clearClock(updated.UID)
 				result.ExternalConflict++
+				traits.hasProtectedConflict = true
 				if r.tracker.setConflict(updated.UID, admissionManager, desiredKey) {
 					logWarningf("pod=%s/%s: the /resize was accepted but its resources were changed on admission (desired %s, got %s); "+
 						"not re-sending until the desired resources change",
@@ -411,24 +487,29 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 			}
 		}
 
-		if status := classifyResize(updated); status == resizeStatusOK {
-			switch actuationState(updated, desired) {
-			case actuationConfirmed:
-				r.tracker.clear(updated.UID)
-			case actuationMismatch:
-				result.ActuationLag++
-				firstSeen := r.tracker.markNotResized(updated.UID, now)
-				age := now.Sub(firstSeen)
-				glog.V(2).Infof("pod=%s/%s actuation mismatch (not resized for %s)", updated.Namespace, updated.Name, age)
-				r.maybeFallbackEvict(ctx, updated, now, age, selfHealing, resizeStatusOK, desired, traits, ensureTemplate, &evictedThisCycle, &result)
-			case actuationUnknown:
-				// Spec now matches desired; see the unpatched-pod case above.
-				result.ActuationUnknown++
-				r.tracker.clear(updated.UID)
+		// Do not trigger fallback on the same cycle as a fresh PATCH: the
+		// kubelet has not observed the updated spec yet, so any resize
+		// condition or status mismatch on `updated` may belong to the previous
+		// generation. Record tracking state and observe kubelet's response on
+		// the next poll.
+		if act := actuationState(updated, desired); act == actuationConfirmed {
+			r.tracker.clear(updated.UID)
+		} else if status := classifyResize(updated); status != resizeStatusOK {
+			switch status {
+			case resizeStatusInProgress:
+				result.InProgress++
+			case resizeStatusDeferred:
+				result.Deferred++
+			case resizeStatusInfeasible:
+				result.Infeasible++
 			}
-		} else {
-			r.accountNotResized(ctx, updated, status, now, selfHealing, desired, traits,
-				ensureTemplate, &evictedThisCycle, &result)
+			r.tracker.markNotResized(updated.UID, now)
+		} else if act == actuationMismatch {
+			result.ActuationLag++
+			r.tracker.markNotResized(updated.UID, now)
+		} else if act == actuationUnknown {
+			result.ActuationUnknown++
+			r.tracker.clear(updated.UID)
 		}
 	}
 
@@ -438,6 +519,8 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 // accountNotResized records a not-yet-completed resize state for one pod.
 func (r *podResizer) accountNotResized(
 	ctx context.Context,
+	target resizeTarget,
+	pods []v1.Pod,
 	pod *v1.Pod,
 	status resizeStatus,
 	now time.Time,
@@ -461,7 +544,7 @@ func (r *podResizer) accountNotResized(
 	firstSeen := r.tracker.markNotResized(pod.UID, now)
 	age := now.Sub(firstSeen)
 	glog.V(2).Infof("pod=%s/%s resize %s (not resized for %s)", pod.Namespace, pod.Name, status, age)
-	r.maybeFallbackEvict(ctx, pod, now, age, selfHeals, status, desired, traits, ensureTemplate, evictedThisCycle, result)
+	r.maybeFallbackEvict(ctx, target, pods, pod, now, age, selfHeals, status, desired, traits, ensureTemplate, evictedThisCycle, result)
 }
 
 // yieldToOtherManager handles a pod whose fields cpvpa wants to change were
@@ -583,6 +666,177 @@ func formatPodRequests(pod *v1.Pod, desired map[string]v1.ResourceRequirements) 
 	return formatResourceRequests(current)
 }
 
+// hasProtectedConflict reports without side effects whether pod is currently
+// yielded to another resizer or an admission webhook, so a workload-wide
+// fallback rollout must not replace it.
+func (r *podResizer) hasProtectedConflict(pod *v1.Pod, desired map[string]v1.ResourceRequirements, desiredKey string) bool {
+	if (pod.Status.Phase != v1.PodRunning && pod.Status.Phase != v1.PodPending) || pod.DeletionTimestamp != nil {
+		return false
+	}
+	if _, needsPatch := buildResizePatch(pod, desired); !needsPatch {
+		return false
+	}
+	yield := r.onConflict != ConflictOverride
+	if e, ok := r.tracker.conflict(pod.UID); ok {
+		switch {
+		case e.takingBack && e.desiredKey == desiredKey:
+			return false
+		case e.desiredKey != desiredKey && e.manager != admissionManager && yield:
+			return false
+		case e.desiredKey != desiredKey:
+			// Stale entry; re-check managedFields below.
+		case e.manager == admissionManager || yield:
+			return true
+		}
+	}
+	if !yield {
+		return false
+	}
+	manager, _ := externalResizeOwner(pod, desired)
+	return manager != ""
+}
+
+// hasManagedContainer reports whether pod defines at least one container in
+// desired. An older-revision pod missing a renamed container returns false.
+func hasManagedContainer(pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool {
+	for i := range pod.Spec.Containers {
+		if _, managed := desired[pod.Spec.Containers[i].Name]; managed {
+			return true
+		}
+	}
+	return false
+}
+
+// needsContainerRestart reports whether applying desired to pod changes a cpu
+// or memory field whose container resizePolicy requires RestartContainer.
+func needsContainerRestart(pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool {
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		want, managed := desired[c.Name]
+		if !managed {
+			continue
+		}
+		for _, resName := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+			if !resourceDimensionChanged(c.Resources, want, resName) {
+				continue
+			}
+			if containerRestartPolicy(c, resName) == v1.RestartContainer {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resourceDimensionChanged(have, want v1.ResourceRequirements, name v1.ResourceName) bool {
+	if w, ok := want.Requests[name]; ok {
+		if h, hok := have.Requests[name]; !hok || h.Cmp(w) != 0 {
+			return true
+		}
+	}
+	if w, ok := want.Limits[name]; ok {
+		if h, hok := have.Limits[name]; !hok || h.Cmp(w) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func containerRestartPolicy(c *v1.Container, name v1.ResourceName) v1.ResourceResizeRestartPolicy {
+	for _, p := range c.ResizePolicy {
+		if p.ResourceName == name {
+			return p.RestartPolicy
+		}
+	}
+	return v1.NotRequired
+}
+
+func podReady(pod *v1.Pod) bool {
+	if pod.Status.Phase != v1.PodRunning || pod.DeletionTimestamp != nil {
+		return false
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == v1.PodReady {
+			return c.Status == v1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// podHasUnresolvedRestart reports whether pod has a restart-required resize
+// still in flight or pending actuation (including Deferred, which kubelet may
+// actuate and restart later). An Infeasible PodResizePending (without an
+// actuation error) will not spontaneously restart, so it does not block
+// healthy siblings from converging.
+func podHasUnresolvedRestart(pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool {
+	if _, needsPatch := buildResizePatch(pod, desired); needsPatch {
+		return false
+	}
+	if classifyResize(pod) == resizeStatusInfeasible && !hasActuationError(pod) {
+		return false
+	}
+	statusByName := make(map[string]*v1.ContainerStatus, len(pod.Status.ContainerStatuses))
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		statusByName[cs.Name] = cs
+	}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		want, managed := desired[c.Name]
+		if !managed {
+			continue
+		}
+		cs := statusByName[c.Name]
+		for _, resName := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+			if containerRestartPolicy(c, resName) != v1.RestartContainer {
+				continue
+			}
+			// Only count this dimension if desired actually sets it.
+			_, reqSet := want.Requests[resName]
+			_, limSet := want.Limits[resName]
+			if !reqSet && !limSet {
+				continue
+			}
+			if cs == nil || cs.State.Running == nil {
+				return true
+			}
+			if cs.Resources == nil {
+				continue // unsupported node; actuationUnknown
+			}
+			if resourceDimensionChanged(*cs.Resources, want, resName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canDisruptPod reports whether disrupting pod (via a RestartContainer resize
+// or targeted eviction) preserves sibling availability on a multi-replica
+// workload: no pod is terminating, desired replica count is present, and every
+// other replica is Ready with no unresolved restart-required resize.
+func canDisruptPod(pod *v1.Pod, pods []v1.Pod, effectiveReplicas int32, desired map[string]v1.ResourceRequirements) bool {
+	if effectiveReplicas < 2 {
+		return true
+	}
+	if len(pods) < int(effectiveReplicas) {
+		return false
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil {
+			return false
+		}
+		if p.UID == pod.UID {
+			continue
+		}
+		if !podReady(p) || podHasUnresolvedRestart(p, desired) {
+			return false
+		}
+	}
+	return true
+}
+
 // noteRejection accounts for one pod whose resize is rejected: it records
 // the rejection (it is the only caller of setRejection, so the once-per-(pod,
 // reason) warning fires exactly once), counts it, and feeds the pod to the
@@ -591,6 +845,8 @@ func formatPodRequests(pod *v1.Pod, desired map[string]v1.ResourceRequirements) 
 // node, so the node-bound guard must not block recreation for it.
 func (r *podResizer) noteRejection(
 	ctx context.Context,
+	target resizeTarget,
+	pods []v1.Pod,
 	pod *v1.Pod,
 	reason resizeRejection,
 	cause string, // API server message, when the rejection came from a 422
@@ -621,7 +877,7 @@ func (r *podResizer) noteRejection(
 				pod.Namespace, pod.Name, reason)
 		}
 	}
-	r.accountNotResized(ctx, pod, resizeStatusRejected, now, selfHeals, desired, traits, ensureTemplate, evictedThisCycle, result)
+	r.accountNotResized(ctx, target, pods, pod, resizeStatusRejected, now, selfHeals, desired, traits, ensureTemplate, evictedThisCycle, result)
 }
 
 // hasActuationError reports whether the kubelet reported a resize actuation
@@ -1015,6 +1271,8 @@ func rejectionReasonFromError(err error) (resizeRejection, string) {
 // maybeFallbackEvict handles the InPlaceOrRecreate fallback for one not-resized pod.
 func (r *podResizer) maybeFallbackEvict(
 	ctx context.Context,
+	target resizeTarget,
+	pods []v1.Pod,
 	pod *v1.Pod,
 	now time.Time,
 	age time.Duration,
@@ -1096,43 +1354,64 @@ func (r *podResizer) maybeFallbackEvict(
 			pod.Namespace, pod.Name, age)
 		return
 	}
-	if !selfHeals && *evictedThisCycle >= r.fallbackConfig.MaxPodsPerCycle {
-		return
-	}
-	changed, err := ensureTemplate()
-	if err != nil {
-		glog.Errorf("fallback: template patch failed, not recreating pod=%s/%s this cycle: %v",
-			pod.Namespace, pod.Name, err)
-		result.Errors++
-		return
-	}
-	if selfHeals {
-		if changed {
-			glog.Infof("fallback: template updated; controller will recreate pod=%s/%s (not resized for %s)",
+	// Targeted eviction for a self-healing Deployment whose template and the
+	// pod's own ReplicaSet already carry the desired size (e.g. after scaling
+	// up in-place and scaling back down to base): a template patch would be a
+	// permanent no-op, whereas evicting only this pod recreates it at desired
+	// without rolling healthy (or conflict-protected) siblings.
+	targetedEvict := selfHeals && !traits.nodeBound && target.PodRecreatesAtDesired(ctx, pod, desired)
+	if selfHeals && !targetedEvict && traits.hasProtectedConflict {
+		if r.tracker.firstWarning(pod.UID, "fallback-skip") {
+			logWarningf("pod=%s/%s not resized for %s, but skipping workload rollout: another pod is yielded to an external resizer or admission webhook",
 				pod.Namespace, pod.Name, age)
-			result.RecreateTriggered++
-			r.tracker.clear(pod.UID)
+		}
+		return
+	}
+	if (!selfHeals || targetedEvict) && *evictedThisCycle >= r.fallbackConfig.MaxPodsPerCycle {
+		return
+	}
+	if targetedEvict && !canDisruptPod(pod, pods, traits.effectiveReplicas, desired) {
+		glog.V(2).Infof("deferring targeted fallback eviction for pod=%s/%s until siblings are ready",
+			pod.Namespace, pod.Name)
+		return
+	}
+	if !targetedEvict {
+		changed, err := ensureTemplate()
+		if err != nil {
+			glog.Errorf("fallback: template patch failed, not recreating pod=%s/%s this cycle: %v",
+				pod.Namespace, pod.Name, err)
+			result.Errors++
 			return
 		}
-		// The template already matches desired (a prior cycle, or another pod,
-		// triggered the rollout) yet this pod is still stuck past the grace
-		// period. Re-patching is a no-op and would not start a new rollout, so
-		// do NOT report a recreate or reset the clock — that would mask a
-		// permanently wedged pod. The rollout is most likely blocked because the
-		// desired size is unschedulable; surface it instead.
-		result.RecreateStuck++
-		if age > 3*r.fallbackConfig.GracePeriod {
-			glog.Errorf("pod=%s/%s still not resized %s after its template was already brought to the desired size; "+
-				"the rollout is likely wedged (desired size may be unschedulable) — manual intervention may be needed",
-				pod.Namespace, pod.Name, age)
-		} else {
-			glog.V(2).Infof("pod=%s/%s still not resized %s; template already at desired, awaiting controller rollout",
-				pod.Namespace, pod.Name, age)
+		if selfHeals {
+			if changed {
+				glog.Infof("fallback: template updated; controller will recreate pod=%s/%s (not resized for %s)",
+					pod.Namespace, pod.Name, age)
+				result.RecreateTriggered++
+				r.tracker.clear(pod.UID)
+				return
+			}
+			// The template already matches desired (a prior cycle, or another pod,
+			// triggered the rollout) yet this pod is still stuck past the grace
+			// period. Re-patching is a no-op and would not start a new rollout, so
+			// do NOT report a recreate or reset the clock — that would mask a
+			// permanently wedged pod. The rollout is most likely blocked because the
+			// desired size is unschedulable; surface it instead.
+			result.RecreateStuck++
+			if age > 3*r.fallbackConfig.GracePeriod {
+				glog.Errorf("pod=%s/%s still not resized %s after its template was already brought to the desired size; "+
+					"the rollout is likely wedged (desired size may be unschedulable) — manual intervention may be needed",
+					pod.Namespace, pod.Name, age)
+			} else {
+				glog.V(2).Infof("pod=%s/%s still not resized %s; template already at desired, awaiting controller rollout",
+					pod.Namespace, pod.Name, age)
+			}
+			return
 		}
-		return
 	}
 
 	// Perform the disruption: eviction or direct delete.
+	var err error
 	if r.fallbackConfig.DisruptionMethod == FallbackDisruptionEviction {
 		err = r.evictForFallback(ctx, pod)
 	} else {
@@ -1159,6 +1438,13 @@ func (r *podResizer) maybeFallbackEvict(
 			r.tracker.clear(pod.UID)
 			return
 		}
+		if apierrors.IsConflict(err) {
+			// Precondition failed (pod replaced or updated since LIST): retry next cycle.
+			result.Transient++
+			glog.V(2).Infof("fallback %s precondition conflict for pod=%s/%s: %v",
+				string(r.fallbackConfig.DisruptionMethod), pod.Namespace, pod.Name, err)
+			return
+		}
 		glog.Errorf("fallback %s failed for pod=%s/%s: %v",
 			string(r.fallbackConfig.DisruptionMethod), pod.Namespace, pod.Name, err)
 		result.Errors++
@@ -1171,6 +1457,22 @@ func (r *podResizer) maybeFallbackEvict(
 	r.tracker.clear(pod.UID)
 }
 
+func podPreconditions(pod *v1.Pod) *metav1.Preconditions {
+	if pod.UID == "" && pod.ResourceVersion == "" {
+		return nil
+	}
+	p := &metav1.Preconditions{}
+	if pod.UID != "" {
+		uid := pod.UID
+		p.UID = &uid
+	}
+	if pod.ResourceVersion != "" {
+		rv := pod.ResourceVersion
+		p.ResourceVersion = &rv
+	}
+	return p
+}
+
 // evictForFallback evicts a pod via the Eviction API so the controller
 // recreates it at the new size. The eviction honours PodDisruptionBudgets.
 func (r *podResizer) evictForFallback(ctx context.Context, pod *v1.Pod) error {
@@ -1180,9 +1482,11 @@ func (r *podResizer) evictForFallback(ctx context.Context, pod *v1.Pod) error {
 	eviction := &policyv1.Eviction{
 		ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
 	}
-	if pod.Spec.TerminationGracePeriodSeconds != nil {
+	precond := podPreconditions(pod)
+	if pod.Spec.TerminationGracePeriodSeconds != nil || precond != nil {
 		eviction.DeleteOptions = &metav1.DeleteOptions{
 			GracePeriodSeconds: pod.Spec.TerminationGracePeriodSeconds,
+			Preconditions:      precond,
 		}
 	}
 	return r.clientset.CoreV1().Pods(pod.Namespace).EvictV1(ctx, eviction)
@@ -1199,7 +1503,10 @@ func (r *podResizer) deleteForFallback(ctx context.Context, pod *v1.Pod) error {
 	}
 	return r.clientset.CoreV1().Pods(pod.Namespace).Delete(
 		ctx, pod.Name,
-		metav1.DeleteOptions{GracePeriodSeconds: &grace},
+		metav1.DeleteOptions{
+			GracePeriodSeconds: &grace,
+			Preconditions:      podPreconditions(pod),
+		},
 	)
 }
 
@@ -1543,6 +1850,10 @@ func classifyResize(pod *v1.Pod) resizeStatus {
 		if c.Status != v1.ConditionTrue {
 			continue
 		}
+		// Ignore stale resize conditions from an earlier pod generation.
+		if c.ObservedGeneration > 0 && pod.Generation > 0 && c.ObservedGeneration < pod.Generation {
+			continue
+		}
 		switch c.Type {
 		case v1.PodResizePending:
 			if c.Reason == v1.PodReasonInfeasible {
@@ -1572,18 +1883,34 @@ const (
 	actuationConfirmed actuation = iota // status matches desired for all managed, running containers
 	actuationMismatch                   // kubelet reported resources and they differ from desired
 	actuationUnknown                    // kubelet has not reported (cs.Resources == nil)
+	actuationPending                    // a managed container is not running or has no status yet
 )
 
 // actuationState inspects containerStatuses[].Resources to verify that the
-// kubelet has actuated the desired resize. A container that has not started
-// yet or is not managed by cpvpa is ignored.
+// kubelet has actuated the desired resize for every managed container present
+// in pod.Spec.Containers. Missing status or non-running managed containers
+// return actuationPending rather than vacuously confirming convergence.
 func actuationState(pod *v1.Pod, desired map[string]v1.ResourceRequirements) actuation {
-	sawUnknown := false
+	statusByName := make(map[string]*v1.ContainerStatus, len(pod.Status.ContainerStatuses))
 	for i := range pod.Status.ContainerStatuses {
 		cs := &pod.Status.ContainerStatuses[i]
-		want, managed := desired[cs.Name]
-		if !managed || cs.State.Running == nil {
-			continue // not started yet: spec applies at container start
+		statusByName[cs.Name] = cs
+	}
+
+	sawManaged := false
+	sawPending := false
+	sawUnknown := false
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		want, managed := desired[c.Name]
+		if !managed {
+			continue
+		}
+		sawManaged = true
+		cs, ok := statusByName[c.Name]
+		if !ok || cs.State.Running == nil {
+			sawPending = true
+			continue
 		}
 		if cs.Resources == nil {
 			sawUnknown = true
@@ -1592,6 +1919,9 @@ func actuationState(pod *v1.Pod, desired map[string]v1.ResourceRequirements) act
 		if !resourcesSatisfied(*cs.Resources, want) {
 			return actuationMismatch
 		}
+	}
+	if !sawManaged || sawPending {
+		return actuationPending
 	}
 	if sawUnknown {
 		return actuationUnknown
