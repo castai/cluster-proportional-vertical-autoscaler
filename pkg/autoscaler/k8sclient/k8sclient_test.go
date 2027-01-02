@@ -433,15 +433,15 @@ func TestPatchTemplate_CacheFollowsPatch(t *testing.T) {
 	}
 	tc := &targetClient{meta: *meta, clientset: client}
 	ctx := context.Background()
-	if _, err := tc.IsSelfHealing(ctx); err != nil { // fetches and caches the spec
+	if _, err := tc.trySyncSpec(ctx); err != nil { // fetches and caches the spec
 		t.Fatal(err)
 	}
 	want := map[string]apiv1.ResourceRequirements{"main": {Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("200m")}}}
 
-	if changed, err := tc.PatchTemplate(ctx, want); err != nil || !changed {
+	if changed, _, err := tc.PatchTemplate(ctx, want); err != nil || !changed {
 		t.Fatalf("first patch: changed=%v err=%v, want true/nil", changed, err)
 	}
-	if changed, err := tc.PatchTemplate(ctx, want); err != nil || changed {
+	if changed, _, err := tc.PatchTemplate(ctx, want); err != nil || changed {
 		t.Errorf("second patch, same values: changed=%v err=%v, want false/nil", changed, err)
 	}
 	if patches != 1 {
@@ -506,11 +506,11 @@ func TestPatchTemplate_AdmissionMutationDetected(t *testing.T) {
 	}
 	tc := &targetClient{meta: *meta, clientset: client}
 	ctx := context.Background()
-	if _, err := tc.IsSelfHealing(ctx); err != nil {
+	if _, err := tc.trySyncSpec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]apiv1.ResourceRequirements{"main": {Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("2")}}}
-	changed, err := tc.PatchTemplate(ctx, want)
+	changed, _, err := tc.PatchTemplate(ctx, want)
 	if err == nil || changed {
 		t.Fatalf("PatchTemplate = (changed=%v, err=%v), want (false, admission mutation error)", changed, err)
 	}
@@ -646,7 +646,7 @@ func TestFetchSpec_RejectsOwnedReplicaSet(t *testing.T) {
 		meta:      targetMeta{Kind: "ReplicaSet", GroupVersion: "apps/v1", Namespace: "default", Name: "web-abc12"},
 		clientset: client,
 	}
-	if _, err := tc.TemplatePatchSafe(context.Background()); err == nil || !strings.Contains(err.Error(), "Deployment/web") {
+	if _, err := tc.trySyncSpec(context.Background()); err == nil || !strings.Contains(err.Error(), "Deployment/web") {
 		t.Errorf("err = %v, want error naming owning Deployment/web", err)
 	}
 }
@@ -709,11 +709,11 @@ func TestPatchTemplate_IncludesIdentityMetadata(t *testing.T) {
 	}
 	tc := &targetClient{meta: *meta, clientset: client}
 	ctx := context.Background()
-	if _, err := tc.TemplatePatchSafe(ctx); err != nil {
+	if _, err := tc.trySyncSpec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]apiv1.ResourceRequirements{"main": {Requests: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("200m")}}}
-	if _, err := tc.PatchTemplate(ctx, want); err != nil {
+	if _, _, err := tc.PatchTemplate(ctx, want); err != nil {
 		t.Fatalf("PatchTemplate: %v", err)
 	}
 	var parsed struct {

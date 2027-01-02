@@ -110,11 +110,33 @@ func newResizeRig(t *testing.T, server *httptest.Server) *resizeRig {
 	}
 }
 
+// Test helpers for inspecting/seeding resizeTracker clocks.
+func (t *resizeTracker) getNotResizedSince(uid types.UID) (time.Time, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s := t.pods[uid]; s != nil && !s.notResizedSince.IsZero() {
+		return s.notResizedSince, true
+	}
+	return time.Time{}, false
+}
+
+func (t *resizeTracker) setNotResizedSince(uid types.UID, at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.state(uid).notResizedSince = at
+}
+
+func (t *resizeTracker) setEvictionBlockedSince(uid types.UID, at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.state(uid).evictionBlockedSince = at
+}
+
 // pastGrace pre-seeds the tracker so the named pods appear past the 5-minute
 // fallback grace period (10 minutes ago).
 func (rig *resizeRig) pastGrace(uids ...string) {
 	for _, uid := range uids {
-		rig.tracker.notResizedSince[types.UID(uid)] = time.Now().Add(-10 * time.Minute)
+		rig.tracker.setNotResizedSince(types.UID(uid), time.Now().Add(-10*time.Minute))
 	}
 }
 
@@ -397,10 +419,10 @@ func TestResizeTracker_Retain(t *testing.T) {
 	}
 	tr.retain(live)
 
-	if _, ok := tr.notResizedSince[types.UID("pod-a")]; !ok {
+	if _, ok := tr.getNotResizedSince(types.UID("pod-a")); !ok {
 		t.Fatal("pod-a should still be tracked")
 	}
-	if _, ok := tr.notResizedSince[types.UID("pod-b")]; ok {
+	if _, ok := tr.getNotResizedSince(types.UID("pod-b")); ok {
 		t.Fatal("pod-b should have been pruned")
 	}
 }
@@ -436,38 +458,30 @@ type fakeResizeTarget struct {
 	orderedReady bool
 }
 
-func (f *fakeResizeTarget) NodeBound() bool { return f.nodeBound }
-
-func (f *fakeResizeTarget) OrderedReady() bool { return f.orderedReady }
-
-func (f *fakeResizeTarget) TemplatePodSpec(ctx context.Context) (*v1.PodSpec, error) {
-	return f.templatePodSpec, nil
-}
-
-func (f *fakeResizeTarget) RecreatesAtNewSize(ctx context.Context) (bool, error) {
-	return !f.recreatesOld, nil
-}
-
-func (f *fakeResizeTarget) DesiredReplicas(ctx context.Context) (int32, error) {
-	return f.replicas, nil
-}
-
-func (f *fakeResizeTarget) ValidateManagedContainers(ctx context.Context, desired map[string]v1.ResourceRequirements) error {
+func (f *fakeResizeTarget) Observe(ctx context.Context, desired map[string]v1.ResourceRequirements) (*workloadSnapshot, error) {
 	if f.validateContainers != nil {
-		return f.validateContainers(desired)
+		if err := f.validateContainers(desired); err != nil {
+			return nil, err
+		}
 	}
-	return nil
-}
-
-func (f *fakeResizeTarget) PodRecreatesAtDesired(ctx context.Context, pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool {
-	return f.podRecreatesAtDesired
-}
-
-func (f *fakeResizeTarget) OwnsPod(pod *v1.Pod) bool {
-	if f.ownsPod != nil {
-		return f.ownsPod(pod)
+	pods, err := f.GetOwnedPods(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get owned pods: %w", err)
 	}
-	return true // default: the target owns every selector-matched pod
+	selfHealing := false
+	if f.selfHeals != nil {
+		selfHealing = f.selfHeals(ctx)
+	}
+	return &workloadSnapshot{
+		SelfHealing:                   selfHealing,
+		RecreatesNew:                  !f.recreatesOld,
+		NodeBound:                     f.nodeBound,
+		OrderedReady:                  f.orderedReady,
+		Replicas:                      f.replicas,
+		TemplatePodSpec:               f.templatePodSpec,
+		Pods:                          pods,
+		podRecreatesAtDesiredOverride: f.podRecreatesAtDesired,
+	}, nil
 }
 
 func (f *fakeResizeTarget) GetOwnedPods(ctx context.Context) ([]v1.Pod, error) {
@@ -491,30 +505,15 @@ func (f *fakeResizeTarget) GetOwnedPods(ctx context.Context) ([]v1.Pod, error) {
 	return owned, nil
 }
 
-func (f *fakeResizeTarget) GetPodSelector(ctx context.Context) (labels.Selector, error) {
-	return f.selector, nil
-}
-
-func (f *fakeResizeTarget) IsSelfHealing(ctx context.Context) (bool, error) {
-	if f.selfHeals != nil {
-		return f.selfHeals(ctx), nil
-	}
-	return false, nil
-}
-
-func (f *fakeResizeTarget) PatchTemplate(ctx context.Context, resources map[string]v1.ResourceRequirements) (bool, error) {
+func (f *fakeResizeTarget) PatchTemplate(ctx context.Context, resources map[string]v1.ResourceRequirements) (bool, *v1.PodSpec, error) {
 	if f.patcher != nil {
 		if err := f.patcher(resources); err != nil {
-			return false, err
+			return false, nil, err
 		}
 	}
 	// templateAlreadyCurrent simulates a template that already matches desired,
 	// so the patch is a no-op (changed == false).
-	return !f.templateAlreadyCurrent, nil
-}
-
-func (f *fakeResizeTarget) Namespace() string {
-	return f.namespace
+	return !f.templateAlreadyCurrent, f.templatePodSpec, nil
 }
 
 // makePod builds a pod with the given phase and resize conditions.
@@ -714,7 +713,7 @@ func TestResizeRunningPods_RepatchResetsGraceClock(t *testing.T) {
 	if deleteCount != 0 {
 		t.Errorf("pod was disrupted %d time(s); want 0 — the fresh patch should reset the grace clock", deleteCount)
 	}
-	if _, tracked := rig.tracker.notResizedSince[types.UID("pod-a")]; !tracked {
+	if _, tracked := rig.tracker.getNotResizedSince(types.UID("pod-a")); !tracked {
 		t.Errorf("expected a fresh tracker entry started at patch time, found none")
 	}
 }
@@ -1139,7 +1138,7 @@ func TestResizeRunningPods_PartialFailure_OneOfMany(t *testing.T) {
 	defer server.Close()
 
 	rig := newResizeRig(t, server)
-	rig.tracker.notResizedSince[types.UID("pod-b")] = time.Now().Add(-10 * time.Minute) // past grace
+	rig.tracker.setNotResizedSince(types.UID("pod-b"), time.Now().Add(-10*time.Minute)) // past grace
 
 	fallback := ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1}
 	patcher := func(resources map[string]v1.ResourceRequirements) error { templatePatches++; return nil }
@@ -1211,7 +1210,7 @@ func TestResizeRunningPods_SelfHealingTemplateAlreadyCurrent(t *testing.T) {
 
 	rig := newResizeRig(t, server)
 	// Stuck well past 3x the grace period, so the escalation branch is exercised.
-	rig.tracker.notResizedSince[types.UID("pod-a")] = time.Now().Add(-20 * time.Minute)
+	rig.tracker.setNotResizedSince(types.UID("pod-a"), time.Now().Add(-20*time.Minute))
 
 	fallback := ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1}
 	fake := &fakeResizeTarget{
@@ -1242,7 +1241,7 @@ func TestResizeRunningPods_SelfHealingTemplateAlreadyCurrent(t *testing.T) {
 	if deleted != 0 {
 		t.Errorf("deleted = %d, want 0 (self-healing target must never be disrupted directly)", deleted)
 	}
-	if _, ok := rig.tracker.notResizedSince[types.UID("pod-a")]; !ok {
+	if _, ok := rig.tracker.getNotResizedSince(types.UID("pod-a")); !ok {
 		t.Errorf("tracker entry was cleared; the wedged pod's stuck duration must be retained")
 	}
 }
@@ -1377,7 +1376,7 @@ func TestResizeRunningPods_TransientDeferredNotRecreated(t *testing.T) {
 		t.Errorf("deleteCount = %d, want 0", deleteCount)
 	}
 	// And the pod is now tracked, so a later cycle past grace can act on it.
-	if _, ok := rig.tracker.notResizedSince[types.UID("pod-a")]; !ok {
+	if _, ok := rig.tracker.getNotResizedSince(types.UID("pod-a")); !ok {
 		t.Errorf("expected pod-a to be tracked as not resized")
 	}
 }
@@ -1490,7 +1489,7 @@ func TestResizeRunningPods_DryRunNoFallbackDelete(t *testing.T) {
 	if deleted {
 		t.Error("pod was deleted in dry-run mode")
 	}
-	if _, ok := rig.tracker.notResizedSince[types.UID("pod-a")]; !ok {
+	if _, ok := rig.tracker.getNotResizedSince(types.UID("pod-a")); !ok {
 		t.Errorf("expected pod-a tracker entry to be retained in dry-run")
 	}
 }
@@ -1646,7 +1645,7 @@ func TestResizeRunningPods_EvictionSuccess(t *testing.T) {
 	if !evicted {
 		t.Error("pod was NOT evicted")
 	}
-	if _, ok := rig.tracker.notResizedSince[types.UID("pod-a")]; ok {
+	if _, ok := rig.tracker.getNotResizedSince(types.UID("pod-a")); ok {
 		t.Error("tracker entry should be cleared after successful eviction")
 	}
 }
@@ -1681,7 +1680,7 @@ func TestResizeRunningPods_EvictionBlockedByPDB(t *testing.T) {
 	if result.Errors != 0 {
 		t.Errorf("Errors = %d, want 0", result.Errors)
 	}
-	if _, ok := rig.tracker.notResizedSince[types.UID("pod-a")]; !ok {
+	if _, ok := rig.tracker.getNotResizedSince(types.UID("pod-a")); !ok {
 		t.Error("tracker entry should be retained when eviction is blocked")
 	}
 	if result.RecreateTriggered != 0 {
@@ -1709,7 +1708,7 @@ func TestResizeRunningPods_EvictionBlockedEscalation(t *testing.T) {
 	rig := newResizeRig(t, server)
 	rig.pastGrace("pod-a")
 	// Pre-seed eviction blocked time so it exceeds 3× grace (15 min).
-	rig.tracker.evictionBlockedSince[types.UID("pod-a")] = time.Now().Add(-20 * time.Minute)
+	rig.tracker.setEvictionBlockedSince(types.UID("pod-a"), time.Now().Add(-20*time.Minute))
 
 	result := rig.run(map[string]v1.ResourceRequirements{"main": res}, ResizeModeInPlaceOrRecreate, fallback, false)
 	if result.EvictionBlocked != 1 {
@@ -1749,7 +1748,7 @@ func TestResizeRunningPods_EvictionNotFound(t *testing.T) {
 		t.Errorf("Errors = %d, want 0", result.Errors)
 	}
 	// Tracker should be cleared because the pod is already gone.
-	if _, ok := rig.tracker.notResizedSince[types.UID("pod-a")]; ok {
+	if _, ok := rig.tracker.getNotResizedSince(types.UID("pod-a")); ok {
 		t.Error("tracker entry should be cleared when pod is NotFound")
 	}
 }
@@ -1948,7 +1947,7 @@ func TestResizeRunningPods_UnsupportedNodeSuppressed(t *testing.T) {
 		if result.Infeasible != 0 {
 			t.Errorf("cycle %d: Infeasible=%d, want 0 (a rejection is counted as Rejected, not Infeasible)", cycle, result.Infeasible)
 		}
-		if _, tracked := rig.tracker.notResizedSince[types.UID("pod-a")]; !tracked {
+		if _, tracked := rig.tracker.getNotResizedSince(types.UID("pod-a")); !tracked {
 			t.Errorf("cycle %d: rejection should feed the fallback clock", cycle)
 		}
 		if reason, ok := rig.tracker.rejection(types.UID("pod-a"), ""); !ok || reason != rejectNodeUnsupported {
@@ -2025,7 +2024,7 @@ func TestResizeRunningPods_AtDesiredOnUnsupportedNodeConverged(t *testing.T) {
 					t.Errorf("disruptions=%d templatePatches=%d /resize=%d over 3 polls, want 0/0/0",
 						disruptions, templatePatches, patches)
 				}
-				if _, tracked := rig.tracker.notResizedSince[types.UID("pod-a")]; tracked {
+				if _, tracked := rig.tracker.getNotResizedSince(types.UID("pod-a")); tracked {
 					t.Error("a converged pod must not stay on the fallback clock")
 				}
 				if *warnings != 0 {
@@ -2646,7 +2645,7 @@ func TestResizeRunningPods_RepatchGraceClockOnStuckPod(t *testing.T) {
 
 			rig := newResizeRig(t, server)
 			rig.pastGrace("pod-a")
-			seeded := rig.tracker.notResizedSince[types.UID("pod-a")]
+			seeded, _ := rig.tracker.getNotResizedSince(types.UID("pod-a"))
 			fallback := ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionDelete}
 
 			// Cycle 1: PATCH /resize accepted; never disrupt on the same cycle.
@@ -2658,11 +2657,11 @@ func TestResizeRunningPods_RepatchGraceClockOnStuckPod(t *testing.T) {
 				t.Fatalf("cycle 1: disruptions = %d, want 0 (must not fall back on the same cycle as PATCH)", disruptions)
 			}
 			if tc.wantKept {
-				if got := rig.tracker.notResizedSince[types.UID("pod-a")]; !got.Equal(seeded) {
+				if got, _ := rig.tracker.getNotResizedSince(types.UID("pod-a")); !got.Equal(seeded) {
 					t.Errorf("cycle 1: grace clock = %v, want preserved %v", got, seeded)
 				}
 			} else {
-				got, tracked := rig.tracker.notResizedSince[types.UID("pod-a")]
+				got, tracked := rig.tracker.getNotResizedSince(types.UID("pod-a"))
 				if !tracked || !got.After(seeded) {
 					t.Errorf("cycle 1: grace clock = (%v, tracked=%v), want restarted after %v", got, tracked, seeded)
 				}
@@ -2907,7 +2906,7 @@ func TestResizeRunningPods_YieldsToOtherResizer(t *testing.T) {
 		}
 		// Already on the first poll: a stale clock would survive until cpvpa
 		// takes the fields back, and could fire the fallback right then.
-		if _, tracked := cr.rig.tracker.notResizedSince[types.UID("pod-a")]; tracked {
+		if _, tracked := cr.rig.tracker.getNotResizedSince(types.UID("pod-a")); tracked {
 			t.Errorf("cycle %d: a yielded pod must not stay on the fallback clock", cycle)
 		}
 	}
@@ -2917,7 +2916,7 @@ func TestResizeRunningPods_YieldsToOtherResizer(t *testing.T) {
 	if *warnings != 1 {
 		t.Errorf("warnings = %d, want 1", *warnings)
 	}
-	if _, tracked := cr.rig.tracker.notResizedSince[types.UID("pod-a")]; tracked {
+	if _, tracked := cr.rig.tracker.getNotResizedSince(types.UID("pod-a")); tracked {
 		t.Error("a yielded pod must not stay on the fallback clock")
 	}
 }
@@ -3845,7 +3844,7 @@ func TestResizeRunningPods_DisruptionPreconditionConflict(t *testing.T) {
 	if res.Transient != 1 || res.Errors != 0 || res.Evicted != 0 {
 		t.Errorf("Transient=%d Errors=%d Evicted=%d, want 1/0/0", res.Transient, res.Errors, res.Evicted)
 	}
-	if _, ok := rig.tracker.notResizedSince[types.UID("pod-a")]; !ok {
+	if _, ok := rig.tracker.getNotResizedSince(types.UID("pod-a")); !ok {
 		t.Errorf("tracker entry should be retained after precondition conflict")
 	}
 }

@@ -477,7 +477,8 @@ type targetClient struct {
 }
 
 // PatchTemplate updates spec.template.spec.containers[].resources on the workload.
-// It returns whether the patch actually changed the template: if the template
+// It returns whether the patch actually changed the template and the persisted
+// pod template spec (when cached/returned by the API server): if the template
 // is already known to match desired for every managed container, no patch is
 // issued and changed is false.
 //
@@ -486,10 +487,10 @@ type targetClient struct {
 // 1.33+, where these kinds exist only in apps/v1) but not necessarily for
 // Recreate mode, which must keep working on older clusters whose target lives
 // in an older API group.
-func (t *targetClient) PatchTemplate(ctx context.Context, resources map[string]v1.ResourceRequirements) (changed bool, err error) {
+func (t *targetClient) PatchTemplate(ctx context.Context, resources map[string]v1.ResourceRequirements) (changed bool, updatedSpec *v1.PodSpec, err error) {
 	if t.cachedSpec != nil {
 		if templateMatches(t.cachedSpec.TemplateResources, resources) {
-			return false, nil // already at desired; patching would be a no-op
+			return false, nil, nil // already at desired; patching would be a no-op
 		}
 		if reason := RequestAboveLimit(t.cachedSpec.TemplateResources, resources); reason != "" {
 			// Replicate the API server's request<=limit validation locally:
@@ -497,12 +498,12 @@ func (t *targetClient) PatchTemplate(ctx context.Context, resources map[string]v
 			// would 422 every poll. Only possible when the template has
 			// been fetched (in-place fallback path); Recreate mode has no
 			// cached spec and keeps the legacy behavior.
-			return false, fmt.Errorf("invalid resources: %s", reason)
+			return false, nil, fmt.Errorf("invalid resources: %s", reason)
 		}
 	}
 	if t.dryRun {
 		glog.Infof("dry-run: would patch %s/%s template resources", t.meta.Kind, t.meta.Name)
-		return true, nil
+		return true, nil, nil
 	}
 	ctrs := make([]interface{}, 0, len(resources))
 	for ctrName, res := range resources {
@@ -537,11 +538,11 @@ func (t *targetClient) PatchTemplate(ctx context.Context, resources map[string]v
 
 	jb, err := json.Marshal(patch)
 	if err != nil {
-		return false, fmt.Errorf("can't marshal template patch to JSON: %v", err)
+		return false, nil, fmt.Errorf("can't marshal template patch to JSON: %v", err)
 	}
 	returnedSpec, newRV, err := t.meta.Patch(ctx, t.clientset, types.StrategicMergePatchType, jb)
 	if err != nil {
-		return false, fmt.Errorf("template patch failed: %v", err)
+		return false, nil, fmt.Errorf("template patch failed: %v", err)
 	}
 	// Keep the cached template (both TemplatePodSpec and TemplateResources) in
 	// step with what the API server persisted, so admission mutations (such as
@@ -554,7 +555,7 @@ func (t *targetClient) PatchTemplate(ctx context.Context, resources map[string]v
 			t.cachedSpec.TemplatePodSpec = returnedSpec
 			t.cachedSpec.TemplateResources = containerResources(returnedSpec.Containers)
 			if !templateMatches(t.cachedSpec.TemplateResources, resources) {
-				return false, fmt.Errorf("template patch was mutated on admission (desired %s, got %s)",
+				return false, nil, fmt.Errorf("template patch was mutated on admission (desired %s, got %s)",
 					formatResourceRequests(resources), formatResourceRequests(t.cachedSpec.TemplateResources))
 			}
 		} else {
@@ -575,8 +576,9 @@ func (t *targetClient) PatchTemplate(ctx context.Context, resources map[string]v
 				t.cachedSpec.TemplatePodSpec.Containers = mergedContainerSlice(t.cachedSpec.TemplatePodSpec.Containers, resources)
 			}
 		}
+		return true, t.cachedSpec.TemplatePodSpec, nil
 	}
-	return true, nil
+	return true, nil, nil
 }
 
 // containerResources extracts a name->resources map from a container list.
@@ -801,75 +803,39 @@ func (t *targetClient) fetchSpec(ctx context.Context) (*targetSpec, error) {
 	return &spec, nil
 }
 
-// IsSelfHealing reports whether the target controller recreates its pods on
-// its own in response to a template change.
-func (t *targetClient) IsSelfHealing(ctx context.Context) (bool, error) {
-	spec, err := t.trySyncSpec(ctx)
-	if err != nil {
-		return false, err
-	}
-	return spec.IsSelfHealing, nil
-}
-
-// TemplatePatchSafe reports whether patching the template never rolls pods,
-// now or later.
-func (t *targetClient) TemplatePatchSafe(ctx context.Context) (bool, error) {
-	spec, err := t.trySyncSpec(ctx)
-	if err != nil {
-		return false, err
-	}
-	return spec.TemplatePatchSafe, nil
-}
-
-// RecreatesAtNewSize reports whether a pod deleted by the fallback comes back
-// from the current template.
-func (t *targetClient) RecreatesAtNewSize(ctx context.Context) (bool, error) {
-	spec, err := t.trySyncSpec(ctx)
-	if err != nil {
-		return false, err
-	}
-	return spec.RecreatesAtNewSize, nil
-}
-
-// NodeBound reports whether the target's pods are pinned to their node
-// (DaemonSet): a recreated pod asks the same node for the same resources, so
-// recreation cannot fix a pod that does not fit its node.
-func (t *targetClient) NodeBound() bool {
-	return strings.EqualFold(t.meta.Kind, "daemonset")
-}
-
-// DesiredReplicas returns the target's configured replica count (0 for
-// DaemonSets or unset).
-func (t *targetClient) DesiredReplicas(ctx context.Context) (int32, error) {
-	spec, err := t.trySyncSpec(ctx)
-	if err != nil {
-		return 0, err
-	}
-	return spec.Replicas, nil
-}
-
-// TemplatePodSpec returns the target workload's current pod template spec.
-func (t *targetClient) TemplatePodSpec(ctx context.Context) (*v1.PodSpec, error) {
+// Observe fetches the target workload specification, validates that every
+// configured container exists in the template, lists owned pods, and returns a
+// single per-cycle workloadSnapshot.
+func (t *targetClient) Observe(ctx context.Context, desired map[string]v1.ResourceRequirements) (*workloadSnapshot, error) {
 	spec, err := t.trySyncSpec(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return spec.TemplatePodSpec, nil
-}
-
-// OrderedReady reports whether the target is an OnDelete StatefulSet with
-// OrderedReady pod management.
-func (t *targetClient) OrderedReady() bool {
-	return t.cachedSpec != nil && t.cachedSpec.OrderedReady
-}
-
-// ValidateManagedContainers verifies that every container name configured in
-// desired exists in the target workload's regular pod template containers.
-func (t *targetClient) ValidateManagedContainers(ctx context.Context, desired map[string]v1.ResourceRequirements) error {
-	spec, err := t.trySyncSpec(ctx)
-	if err != nil {
-		return err
+	if err := t.validateContainers(spec, desired); err != nil {
+		return nil, err
 	}
+	pods, err := t.GetOwnedPods(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get owned pods: %w", err)
+	}
+	return &workloadSnapshot{
+		SelfHealing:       spec.IsSelfHealing,
+		RecreatesNew:      spec.RecreatesAtNewSize,
+		NodeBound:         strings.EqualFold(t.meta.Kind, "daemonset"),
+		OrderedReady:      spec.OrderedReady,
+		Replicas:          spec.Replicas,
+		TemplatePodSpec:   spec.TemplatePodSpec,
+		TemplateResources: spec.TemplateResources,
+		RolloutInProgress: spec.RolloutInProgress,
+		Pods:              pods,
+		isDeployment:      strings.EqualFold(t.meta.Kind, "deployment"),
+		rsCache:           t.rsCache,
+	}, nil
+}
+
+// validateContainers verifies that every container name configured in desired
+// exists in the target workload's regular pod template containers.
+func (t *targetClient) validateContainers(spec *targetSpec, desired map[string]v1.ResourceRequirements) error {
 	if len(spec.TemplateResources) == 0 {
 		return nil
 	}
@@ -885,28 +851,6 @@ func (t *targetClient) ValidateManagedContainers(ctx context.Context, desired ma
 			t.meta.Kind, t.meta.Name, strings.Join(missing, ", "))
 	}
 	return nil
-}
-
-// PodRecreatesAtDesired reports whether directly evicting a stuck Deployment
-// pod will recreate it at desired without a template rollout: the Deployment
-// template already matches desired, no rollout is currently in progress, and
-// the pod's owning ReplicaSet already carries the desired template.
-func (t *targetClient) PodRecreatesAtDesired(ctx context.Context, pod *v1.Pod, desired map[string]v1.ResourceRequirements) bool {
-	if !strings.EqualFold(t.meta.Kind, "deployment") || t.cachedSpec == nil {
-		return false
-	}
-	if t.cachedSpec.RolloutInProgress || !templateMatches(t.cachedSpec.TemplateResources, desired) {
-		return false
-	}
-	ctrl := metav1.GetControllerOf(pod)
-	if ctrl == nil {
-		return false
-	}
-	info, ok := t.rsCache[ctrl.Name]
-	if !ok || !info.owned || info.uid != ctrl.UID || len(info.resources) == 0 {
-		return false
-	}
-	return templateMatches(info.resources, desired)
 }
 
 // cycleProblems is the part of a resize cycle summary that needs attention.
@@ -984,14 +928,18 @@ func (k *k8sClient) UpdateResources(ctx context.Context, resources map[string]v1
 			// InPlaceOrRecreate degraded to Recreate on an older cluster:
 			// keep in-place target safety checks (reject controller-owned
 			// ReplicaSets and unknown container names) before patching.
-			if err := target.ValidateManagedContainers(ctx, resources); err != nil {
+			spec, err := target.trySyncSpec(ctx)
+			if err != nil {
+				return err
+			}
+			if err := target.validateContainers(spec, resources); err != nil {
 				return err
 			}
 		}
 		if !reqsChanged {
 			return nil
 		}
-		_, err := target.PatchTemplate(ctx, resources)
+		_, _, err := target.PatchTemplate(ctx, resources)
 		return err
 	}
 
@@ -1005,16 +953,16 @@ func (k *k8sClient) UpdateResources(ctx context.Context, resources map[string]v1
 	// InPlaceOrRecreate fallback may change it. A failed template patch
 	// (RBAC, conflict, request above limit) must not block in-place
 	// resizing of the live pods: it is reported after the resize pass.
-	patchSafe, err := target.TemplatePatchSafe(ctx)
+	spec, err := target.trySyncSpec(ctx)
 	if err != nil {
 		return fmt.Errorf("template check: %w", err)
 	}
-	if err := target.ValidateManagedContainers(ctx, resources); err != nil {
+	if err := target.validateContainers(spec, resources); err != nil {
 		return err
 	}
 	var templateErr error
-	if patchSafe {
-		if _, err := target.PatchTemplate(ctx, resources); err != nil {
+	if spec.TemplatePatchSafe {
+		if _, _, err := target.PatchTemplate(ctx, resources); err != nil {
 			templateErr = fmt.Errorf("template patch: %w", err)
 		}
 	}
