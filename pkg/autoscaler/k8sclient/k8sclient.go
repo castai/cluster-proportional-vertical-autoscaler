@@ -438,12 +438,21 @@ type targetSpec struct {
 	// workload's pod template, captured when the spec is fetched. It lets
 	// PatchTemplate detect when a template patch would be a no-op.
 	TemplateResources map[string]v1.ResourceRequirements
+	// TemplatePodSpec is the current workload pod template spec, used by
+	// DaemonSet fit checks so replacements reflect template changes (new
+	// sidecars, init containers, unmanaged container updates, pod-level
+	// resources) rather than only the old live pod's spec.
+	TemplatePodSpec *v1.PodSpec
 	// Replicas is the desired replica count for Deployment/ReplicaSet/StatefulSet
 	// (0 when unknown or for DaemonSets).
 	Replicas int32
 	// RolloutInProgress is true when a Deployment is actively rolling out a
 	// template change (unobserved generation or mixed/surged ReplicaSets).
 	RolloutInProgress bool
+	// OrderedReady is true for an OnDelete StatefulSet with OrderedReady pod
+	// management (the default), where an unready lower ordinal blocks creation
+	// of subsequent ordinals.
+	OrderedReady bool
 }
 
 // rsInfo caches the fetched ReplicaSet identity, ownership, and template
@@ -711,6 +720,7 @@ func (t *targetClient) fetchSpec(ctx context.Context) (*targetSpec, error) {
 		spec.IsSelfHealing = !dep.Spec.Paused
 		spec.RecreatesAtNewSize = !dep.Spec.Paused
 		spec.TemplateResources = containerResources(dep.Spec.Template.Spec.Containers)
+		spec.TemplatePodSpec = dep.Spec.Template.Spec.DeepCopy()
 		replicas := int32(1)
 		if dep.Spec.Replicas != nil {
 			replicas = *dep.Spec.Replicas
@@ -732,6 +742,7 @@ func (t *targetClient) fetchSpec(ctx context.Context) (*targetSpec, error) {
 		spec.TemplatePatchSafe = onDelete
 		spec.RecreatesAtNewSize = true
 		spec.TemplateResources = containerResources(ds.Spec.Template.Spec.Containers)
+		spec.TemplatePodSpec = ds.Spec.Template.Spec.DeepCopy()
 	case "replicaset":
 		rs, err := t.clientset.AppsV1().ReplicaSets(t.meta.Namespace).Get(ctx, t.meta.Name, metav1.GetOptions{})
 		if err != nil {
@@ -747,6 +758,7 @@ func (t *targetClient) fetchSpec(ctx context.Context) (*targetSpec, error) {
 		spec.TemplatePatchSafe = true
 		spec.RecreatesAtNewSize = true
 		spec.TemplateResources = containerResources(rs.Spec.Template.Spec.Containers)
+		spec.TemplatePodSpec = rs.Spec.Template.Spec.DeepCopy()
 		if rs.Spec.Replicas != nil {
 			spec.Replicas = *rs.Spec.Replicas
 		}
@@ -767,6 +779,8 @@ func (t *targetClient) fetchSpec(ctx context.Context) (*targetSpec, error) {
 		spec.TemplatePatchSafe = onDelete
 		spec.RecreatesAtNewSize = !partitioned
 		spec.TemplateResources = containerResources(ss.Spec.Template.Spec.Containers)
+		spec.TemplatePodSpec = ss.Spec.Template.Spec.DeepCopy()
+		spec.OrderedReady = onDelete && ss.Spec.PodManagementPolicy != appsv1.ParallelPodManagement
 		if ss.Spec.Replicas != nil {
 			spec.Replicas = *ss.Spec.Replicas
 		}
@@ -828,6 +842,21 @@ func (t *targetClient) DesiredReplicas(ctx context.Context) (int32, error) {
 		return 0, err
 	}
 	return spec.Replicas, nil
+}
+
+// TemplatePodSpec returns the target workload's current pod template spec.
+func (t *targetClient) TemplatePodSpec(ctx context.Context) (*v1.PodSpec, error) {
+	spec, err := t.trySyncSpec(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return spec.TemplatePodSpec, nil
+}
+
+// OrderedReady reports whether the target is an OnDelete StatefulSet with
+// OrderedReady pod management.
+func (t *targetClient) OrderedReady() bool {
+	return t.cachedSpec != nil && t.cachedSpec.OrderedReady
 }
 
 // ValidateManagedContainers verifies that every container name configured in

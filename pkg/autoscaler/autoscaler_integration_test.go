@@ -1323,3 +1323,76 @@ func TestPollAPIServer_DegradedInPlaceOrRecreateRejectsOwnedReplicaSet(t *testin
 		})
 	}
 }
+
+// TestPollAPIServer_OnDeleteDaemonSetTemplateSidecarBlocksEviction verifies
+// Finding 2 end-to-end through k8sClient.UpdateResources: when an OnDelete
+// DaemonSet's template has a new 3-CPU sidecar absent from the live pod, the
+// fit check accounts for the template (2+3 = 5 CPU > 4 CPU node) and refuses
+// to evict the running agent.
+func TestPollAPIServer_OnDeleteDaemonSetTemplateSidecarBlocksEviction(t *testing.T) {
+	// base 2 CPU -> desired 2 CPU for agent.
+	const cfg = `{"agent":{"requests":{"cpu":{"base":"2"}}}}`
+	ds := daemonset("agent-ds", appsv1.OnDeleteDaemonSetStrategyType, ctr("agent", "2"), ctr("sidecar", "3"))
+	livePod := directlyOwnedPod(t, "agent-ds-node1", ds, ctr("agent", "100m"))
+	livePod.Spec.NodeName = "node-1"
+	livePod.Status.ContainerStatuses = []apiv1.ContainerStatus{{
+		Name:      "agent",
+		State:     apiv1.ContainerState{Running: &apiv1.ContainerStateRunning{}},
+		Resources: nil, // unsupported node -> rejected -> fallback
+	}}
+
+	rec := &requestRecorder{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nodes/node-1":
+			b, _ := json.Marshal(&apiv1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+				Status:     apiv1.NodeStatus{Allocatable: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("4"), apiv1.ResourceMemory: resource.MustParse("8Gi")}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+			return
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/pods":
+			b, _ := json.Marshal(&apiv1.PodList{Items: []apiv1.Pod{livePod}})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+			return
+		}
+		fc := fakeCluster{cores: []int{4}, target: ds, pods: []apiv1.Pod{livePod}, hasResize: true}
+		fc.handler(t, rec)(w, req)
+	}))
+	defer server.Close()
+
+	resizerClock := clocktesting.NewFakeClock(time.Now())
+	kubeconfig := writeTempKubeconfig(t, server.URL)
+	fallback := k8sclient.ResizeFallbackConfig{
+		GracePeriod:      5 * time.Minute,
+		MaxPodsPerCycle:  1,
+		DisruptionMethod: k8sclient.FallbackDisruptionEviction,
+	}
+	client, err := k8sclient.NewK8sClient(testNamespace, "daemonset/agent-ds", kubeconfig, false, k8sclient.ResizeModeInPlaceOrRecreate, fallback, "", resizerClock)
+	if err != nil {
+		t.Fatalf("NewK8sClient: %v", err)
+	}
+	var scaleCfg ScaleConfig
+	if err := json.Unmarshal([]byte(cfg), &scaleCfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	as := &AutoScaler{
+		k8sClient:     client,
+		defaultConfig: scaleCfg,
+		pollPeriod:    5 * time.Second,
+		clock:         clocktesting.NewFakeClock(time.Now()),
+		stopCh:        make(chan struct{}),
+	}
+	if err := as.pollAPIServer(context.Background()); err != nil {
+		t.Fatalf("cycle 1: %v", err)
+	}
+	resizerClock.Step(6 * time.Minute)
+	if err := as.pollAPIServer(context.Background()); err != nil {
+		t.Fatalf("cycle 2: %v", err)
+	}
+	if rec.evictionCount() != 0 || rec.deleteCount() != 0 {
+		t.Errorf("evictions=%d deletes=%d, want 0/0 (template requires 5 CPU on 4 CPU node)", rec.evictionCount(), rec.deleteCount())
+	}
+}
