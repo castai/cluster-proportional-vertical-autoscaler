@@ -1419,11 +1419,21 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 		return podRequests(&spec, ctrs)
 	}
 	spec := *tmpl
-	ctrs := mergedContainerSlice(tmpl.Containers, desired)
-	tmplNames := make(map[string]bool, len(ctrs))
-	for i := range ctrs {
-		tmplNames[ctrs[i].Name] = true
+	// Step 1: Apply Kubernetes Pod creation defaulting on the replacement
+	// template alone (merged with desired resources) before incorporating
+	// live-pod requests, so requests removed in a newer template revision
+	// cannot suppress pod-level limit defaulting.
+	tmplCtrs := fillDefaultContainerRequests(mergedContainerSlice(tmpl.Containers, desired), nil)
+	spec.InitContainers = fillDefaultContainerRequests(tmpl.InitContainers, nil)
+	defaultPodLevelRequests(&spec, tmplCtrs)
+
+	// Step 2: Conservatively incorporate admission-defaulted live requests
+	// (e.g. namespace LimitRange) and live-only injected containers/overhead.
+	tmplNames := make(map[string]bool, len(tmplCtrs))
+	for i := range tmplCtrs {
+		tmplNames[tmplCtrs[i].Name] = true
 	}
+	ctrs := append([]v1.Container(nil), tmplCtrs...)
 	liveAppReqs := make(map[string]v1.ResourceList, len(pod.Spec.Containers))
 	for i := range pod.Spec.Containers {
 		liveAppReqs[pod.Spec.Containers[i].Name] = pod.Spec.Containers[i].Resources.Requests
@@ -1431,9 +1441,9 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 			ctrs = append(ctrs, pod.Spec.Containers[i])
 		}
 	}
-	initNames := make(map[string]bool, len(tmpl.InitContainers))
-	for i := range tmpl.InitContainers {
-		initNames[tmpl.InitContainers[i].Name] = true
+	initNames := make(map[string]bool, len(spec.InitContainers))
+	for i := range spec.InitContainers {
+		initNames[spec.InitContainers[i].Name] = true
 	}
 	// Preserve conservative initialization ordering for admission-injected
 	// native sidecars (initContainers with restartPolicy=Always): prepending
@@ -1454,13 +1464,12 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 			otherInjected = append(otherInjected, ctr)
 		}
 	}
-	inits := make([]v1.Container, 0, len(injectedSidecars)+len(tmpl.InitContainers)+len(otherInjected))
+	inits := make([]v1.Container, 0, len(injectedSidecars)+len(spec.InitContainers)+len(otherInjected))
 	inits = append(inits, injectedSidecars...)
-	inits = append(inits, tmpl.InitContainers...)
+	inits = append(inits, spec.InitContainers...)
 	inits = append(inits, otherInjected...)
 	spec.InitContainers = fillDefaultContainerRequests(inits, liveInitReqs)
 	ctrs = fillDefaultContainerRequests(ctrs, liveAppReqs)
-	defaultPodLevelRequests(&spec, ctrs)
 	if len(spec.Overhead) == 0 && len(pod.Spec.Overhead) > 0 {
 		spec.Overhead = pod.Spec.Overhead
 	}

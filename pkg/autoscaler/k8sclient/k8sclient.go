@@ -640,11 +640,10 @@ func (t *targetClient) GetOwnedPods(ctx context.Context) ([]v1.Pod, error) {
 // the target itself, so it compares UIDs directly.
 //
 // For Deployment targets the pod is controlled by a ReplicaSet, which must
-// in turn be controlled by the Deployment. The name convention
-// "<deployment>-<pod-template-hash>" is only a cheap first filter: a
-// standalone ReplicaSet or another controller's (e.g. an Argo Rollout with
-// the same name) can match it, so the ReplicaSet's controller UID is checked
-// too, one GET per ReplicaSet per cycle.
+// in turn be controlled by the Deployment. Ownership is verified by fetching
+// the ReplicaSet (cached once per name per cycle) and checking both the
+// ReplicaSet's UID and its controlling Deployment UID — without requiring the
+// "<deployment>-<hash>" naming convention, so adopted ReplicaSets are handled.
 func (t *targetClient) ownsPod(ctx context.Context, spec targetSpec, pod *v1.Pod) (bool, error) {
 	ctrl := metav1.GetControllerOf(pod)
 	if ctrl == nil {
@@ -659,14 +658,7 @@ func (t *targetClient) ownsPod(ctx context.Context, spec targetSpec, pod *v1.Pod
 	case "statefulset":
 		return ctrlKind == "statefulset" && spec.UID != "" && ctrl.UID == spec.UID, nil
 	case "deployment":
-		if ctrlKind != "replicaset" || spec.UID == "" || ctrl.UID == "" {
-			return false, nil
-		}
-		prefix := t.meta.Name + "-"
-		if !strings.HasPrefix(ctrl.Name, prefix) {
-			return false, nil
-		}
-		if hash := ctrl.Name[len(prefix):]; hash == "" || strings.Contains(hash, "-") {
+		if ctrlKind != "replicaset" || spec.UID == "" || ctrl.UID == "" || ctrl.Name == "" {
 			return false, nil
 		}
 		info, ok := t.rsCache[ctrl.Name]

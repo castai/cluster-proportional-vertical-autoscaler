@@ -6004,17 +6004,57 @@ func TestReplacementPodRequests_PodLevelLimitDefaulting(t *testing.T) {
 		}
 	})
 
+	t.Run("removed_live_container_and_init_requests_do_not_suppress_pod_level_defaulting", func(t *testing.T) {
+		// Older live pod had container memory=64Mi and init memory=64Mi, both
+		// removed in the newer template which sets a 9Gi pod-level memory limit.
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				InitContainers: []v1.Container{{Name: "init", Resources: reqs(t, "100m", "64Mi")}},
+				Containers:     []v1.Container{{Name: "agent", Resources: reqs(t, "100m", "64Mi")}},
+			},
+		}
+		tmpl := &v1.PodSpec{
+			Resources:      &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("9Gi")}},
+			InitContainers: []v1.Container{{Name: "init", Resources: cpuReq("100m")}},
+			Containers:     []v1.Container{{Name: "agent", Resources: cpuReq("2")}},
+		}
+		got := replacementPodRequests(pod, tmpl, map[string]v1.ResourceRequirements{"agent": cpuReq("2")})
+		if mem := got[v1.ResourceMemory]; mem.Cmp(resource.MustParse("9Gi")) != 0 {
+			t.Errorf("replacement memory = %s, want 9Gi (live 64Mi must not suppress pod-level defaulting)", mem.String())
+		}
+
+		// Equivalent CPU scenario: live pod had cpu=100m, newer template drops
+		// container CPU request and sets pod-level CPU limit=5.
+		memOnly := v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")}}
+		podCPU := &v1.Pod{
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{{Name: "agent", Resources: reqs(t, "100m", "256Mi")}},
+			},
+		}
+		tmplCPU := &v1.PodSpec{
+			Resources:  &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceCPU: resource.MustParse("5")}},
+			Containers: []v1.Container{{Name: "agent", Resources: memOnly}},
+		}
+		gotCPU := replacementPodRequests(podCPU, tmplCPU, map[string]v1.ResourceRequirements{"agent": memOnly})
+		if cpu := gotCPU[v1.ResourceCPU]; cpu.Cmp(resource.MustParse("5")) != 0 {
+			t.Errorf("replacement cpu = %s, want 5 (live 100m must not suppress pod-level CPU defaulting)", cpu.String())
+		}
+	})
+
 	for _, tc := range []struct {
 		name         string
 		selfHeals    bool
-		ctrMemReq    string // empty -> no container memory request -> defaults from 9Gi pod limit -> does not fit 8Gi node
+		liveMemReq   string // optional memory request on the older running pod
+		ctrMemReq    string // empty -> no container memory request in template -> defaults from 9Gi pod limit -> does not fit 8Gi node
 		wantSkipped  int
 		wantDisrupts int
 	}{
-		{"OnDelete_blocks_when_pod_limit_exceeds_node", false, "", 1, 0},
-		{"RollingUpdate_blocks_when_pod_limit_exceeds_node", true, "", 1, 0},
-		{"OnDelete_allows_when_container_request_below_pod_limit_fits", false, "1Gi", 0, 1},
-		{"RollingUpdate_allows_when_container_request_below_pod_limit_fits", true, "1Gi", 0, 1},
+		{"OnDelete_blocks_when_pod_limit_exceeds_node", false, "", "", 1, 0},
+		{"RollingUpdate_blocks_when_pod_limit_exceeds_node", true, "", "", 1, 0},
+		{"OnDelete_mixed_revision_blocks_when_live_mem_removed_from_template", false, "64Mi", "", 1, 0},
+		{"RollingUpdate_mixed_revision_blocks_when_live_mem_removed_from_template", true, "64Mi", "", 1, 0},
+		{"OnDelete_allows_when_container_request_below_pod_limit_fits", false, "64Mi", "1Gi", 0, 1},
+		{"RollingUpdate_allows_when_container_request_below_pod_limit_fits", true, "64Mi", "1Gi", 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			desiredRes := cpuReq("2")
@@ -6023,9 +6063,13 @@ func TestReplacementPodRequests_PodLevelLimitDefaulting(t *testing.T) {
 			}
 			desired := map[string]v1.ResourceRequirements{"agent": desiredRes}
 
-			pod := makePod("ds-a", v1.PodRunning, nil, cpuReq("100m"))
+			liveRes := cpuReq("100m")
+			if tc.liveMemReq != "" {
+				liveRes = reqs(t, "100m", tc.liveMemReq)
+			}
+			pod := makePod("ds-a", v1.PodRunning, nil, liveRes)
 			pod.Spec.NodeName = "node-1"
-			pod.Spec.Containers = []v1.Container{{Name: "agent", Resources: cpuReq("100m")}}
+			pod.Spec.Containers = []v1.Container{{Name: "agent", Resources: liveRes}}
 			pod.Status.ContainerStatuses = []v1.ContainerStatus{{
 				Name:      "agent",
 				State:     v1.ContainerState{Running: &v1.ContainerStateRunning{}},

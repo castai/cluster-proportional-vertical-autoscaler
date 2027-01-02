@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 	"sigs.k8s.io/yaml"
@@ -611,6 +612,93 @@ func TestOwnsPod_ReplicaSetUIDVerified(t *testing.T) {
 				t.Errorf("ReplicaSet GETs = %d, want 1", rsGets)
 			}
 		})
+	}
+}
+
+// TestOwnsPod_AdoptedReplicaSetCached verifies that an adopted ReplicaSet
+// whose name does not follow "<deployment>-<hash>" is accepted when controlled
+// by the target Deployment's UID, and multiple pods sharing that ReplicaSet
+// require only one ReplicaSet GET per cycle.
+func TestOwnsPod_AdoptedReplicaSetCached(t *testing.T) {
+	controller := true
+	dep := &appsv1.Deployment{
+		TypeMeta:   metav1.TypeMeta{Kind: "Deployment", APIVersion: "apps/v1"},
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "dep-uid"},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+		},
+	}
+	adoptedRS := &appsv1.ReplicaSet{
+		TypeMeta: metav1.TypeMeta{Kind: "ReplicaSet", APIVersion: "apps/v1"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "legacy-api-abc12", Namespace: "default", UID: "rs-adopted-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "dep-uid", Controller: &controller,
+			}},
+		},
+	}
+	foreignRS := &appsv1.ReplicaSet{
+		TypeMeta: metav1.TypeMeta{Kind: "ReplicaSet", APIVersion: "apps/v1"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-xyz89", Namespace: "default", UID: "rs-foreign-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "argoproj.io/v1alpha1", Kind: "Rollout", Name: "web", UID: "rollout-uid", Controller: &controller,
+			}},
+		},
+	}
+	makeRSPod := func(name, rsName string, rsUID types.UID) apiv1.Pod {
+		return apiv1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default", Labels: map[string]string{"app": "web"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rsName, UID: rsUID, Controller: &controller,
+				}},
+			},
+		}
+	}
+	pods := []apiv1.Pod{
+		makeRSPod("adopted-1", "legacy-api-abc12", "rs-adopted-uid"),
+		makeRSPod("adopted-2", "legacy-api-abc12", "rs-adopted-uid"),
+		makeRSPod("foreign-1", "web-xyz89", "rs-foreign-uid"),
+	}
+
+	adoptedGets := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var obj interface{}
+		switch req.URL.Path {
+		case "/apis/apps/v1/namespaces/default/deployments/web":
+			obj = dep
+		case "/apis/apps/v1/namespaces/default/replicasets/legacy-api-abc12":
+			adoptedGets++
+			obj = adoptedRS
+		case "/apis/apps/v1/namespaces/default/replicasets/web-xyz89":
+			obj = foreignRS
+		case "/api/v1/namespaces/default/pods":
+			obj = &apiv1.PodList{Items: pods}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		b, _ := json.Marshal(obj)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(b)
+	}))
+	defer server.Close()
+
+	client := clientset.NewForConfigOrDie(&restclient.Config{Host: server.URL})
+	tcClient := &targetClient{
+		meta:      targetMeta{Kind: "Deployment", GroupVersion: "apps/v1", Namespace: "default", Name: "web"},
+		clientset: client,
+	}
+	owned, err := tcClient.GetOwnedPods(context.Background())
+	if err != nil {
+		t.Fatalf("GetOwnedPods: %v", err)
+	}
+	if len(owned) != 2 || owned[0].Name != "adopted-1" || owned[1].Name != "adopted-2" {
+		t.Errorf("owned = %v, want [adopted-1 adopted-2]", owned)
+	}
+	if adoptedGets != 1 {
+		t.Errorf("adopted ReplicaSet GETs = %d, want 1", adoptedGets)
 	}
 }
 

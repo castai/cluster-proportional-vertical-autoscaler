@@ -778,6 +778,7 @@ func TestPollAPIServer(t *testing.T) {
 						ownedPod("foreign-pod", "other-rs", ctr("main", "10m")),
 					},
 					hasResize: true,
+					foreignRS: map[string]bool{"other-rs": true},
 				},
 				mode:   k8sclient.ResizeModeInPlace,
 				config: baseConfig,
@@ -1173,6 +1174,33 @@ func TestPollAPIServer_DeploymentOwnershipByUID(t *testing.T) {
 	got := rec.resizedPodNames()
 	if len(got) != 1 || got[0] != "web-abc12-mine" {
 		t.Errorf("resized pods = %v, want [web-abc12-mine] (the foreign ReplicaSet's pod must be skipped)", got)
+	}
+}
+
+// TestPollAPIServer_DeploymentAdoptedReplicaSetResized verifies that pods
+// controlled by an adopted ReplicaSet whose name does not follow the
+// "<deployment>-<hash>" convention are still discovered and resized, while a
+// foreign ReplicaSet matching the naming convention remains excluded.
+func TestPollAPIServer_DeploymentAdoptedReplicaSetResized(t *testing.T) {
+	const baseConfig = `{"main":{"requests":{"cpu":{"base":"10m","step":"1m","coresPerStep":1}}}}`
+	cluster := fakeCluster{
+		cores:  []int{2, 2, 2, 1},
+		target: deployment("web", ctr("main", "10m")),
+		pods: []apiv1.Pod{
+			ownedPod("legacy-api-abc12-1", "legacy-api-abc12", ctr("main", "10m")),
+			ownedPod("legacy-api-abc12-2", "legacy-api-abc12", ctr("main", "10m")),
+			ownedPod("web-xyz89-foreign", "web-xyz89", ctr("main", "10m")),
+		},
+		hasResize: true,
+		foreignRS: map[string]bool{"web-xyz89": true},
+	}
+	rec, err := runPoll(t, scenario{cluster: cluster, mode: k8sclient.ResizeModeInPlace, config: baseConfig})
+	if err != nil {
+		t.Fatalf("pollAPIServer: %v", err)
+	}
+	got := rec.resizedPodNames()
+	if len(got) != 2 || got[0] != "legacy-api-abc12-1" || got[1] != "legacy-api-abc12-2" {
+		t.Errorf("resized pods = %v, want [legacy-api-abc12-1 legacy-api-abc12-2]", got)
 	}
 }
 
