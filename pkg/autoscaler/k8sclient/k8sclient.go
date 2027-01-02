@@ -224,9 +224,9 @@ type targetMeta struct {
 }
 
 // Captures the namespace and name to patch, calls the best resource-specific
-// patch method, and returns the patched pod template's container resources and
-// new resourceVersion when the server returns the updated object.
-type patchFunc func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error)
+// patch method, and returns the persisted pod template spec and new
+// resourceVersion when the server returns the updated object.
+type patchFunc func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error)
 
 func newTargetMeta(kind string, groupVersions map[string]bool, namespace, name string) (*targetMeta, error) {
 	groupVer, patcher, err := findPatcher(kind, groupVersions)
@@ -243,7 +243,7 @@ func newTargetMeta(kind string, groupVersions map[string]bool, namespace, name s
 	}, nil
 }
 
-func (tgt *targetMeta) Patch(ctx context.Context, client kubernetes.Interface, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+func (tgt *targetMeta) Patch(ctx context.Context, client kubernetes.Interface, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 	return tgt.patcher(ctx, client, tgt.Namespace, tgt.Name, pt, data)
 }
 
@@ -272,42 +272,42 @@ func findPatcher(kind string, groupVersions map[string]bool) (string, patchFunc,
 func findDeploymentPatcher(groupVersions map[string]bool) (string, patchFunc, error) {
 	// Find the best API to use - newest API first.
 	if groupVersions["apps/v1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1().Deployments(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1", patchFunc(fn), nil
 	}
 	if groupVersions["apps/v1beta2"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1beta2().Deployments(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1beta2", patchFunc(fn), nil
 	}
 	if groupVersions["apps/v1beta1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1beta1().Deployments(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1beta1", patchFunc(fn), nil
 	}
 	if groupVersions["extensions/v1beta1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.ExtensionsV1beta1().Deployments(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "extensions/v1beta1", patchFunc(fn), nil
 	}
@@ -317,32 +317,32 @@ func findDeploymentPatcher(groupVersions map[string]bool) (string, patchFunc, er
 func findDaemonSetPatcher(groupVersions map[string]bool) (string, patchFunc, error) {
 	// Find the best API to use - newest API first.
 	if groupVersions["apps/v1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1().DaemonSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1", patchFunc(fn), nil
 	}
 	if groupVersions["apps/v1beta2"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1beta2().DaemonSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1beta2", patchFunc(fn), nil
 	}
 	if groupVersions["extensions/v1beta1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.ExtensionsV1beta1().DaemonSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "extensions/v1beta1", patchFunc(fn), nil
 	}
@@ -352,32 +352,32 @@ func findDaemonSetPatcher(groupVersions map[string]bool) (string, patchFunc, err
 func findReplicaSetPatcher(groupVersions map[string]bool) (string, patchFunc, error) {
 	// Find the best API to use - newest API first.
 	if groupVersions["apps/v1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1().ReplicaSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1", patchFunc(fn), nil
 	}
 	if groupVersions["apps/v1beta2"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1beta2().ReplicaSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1beta2", patchFunc(fn), nil
 	}
 	if groupVersions["extensions/v1beta1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.ExtensionsV1beta1().ReplicaSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "extensions/v1beta1", patchFunc(fn), nil
 	}
@@ -387,32 +387,32 @@ func findReplicaSetPatcher(groupVersions map[string]bool) (string, patchFunc, er
 func findStatefulSetPatcher(groupVersions map[string]bool) (string, patchFunc, error) {
 	// Find the best API to use - newest API first.
 	if groupVersions["apps/v1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1().StatefulSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1", patchFunc(fn), nil
 	}
 	if groupVersions["apps/v1beta2"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1beta2().StatefulSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1beta2", patchFunc(fn), nil
 	}
 	if groupVersions["apps/v1beta1"] {
-		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (map[string]v1.ResourceRequirements, string, error) {
+		fn := func(ctx context.Context, client kubernetes.Interface, namespace, name string, pt types.PatchType, data []byte) (*v1.PodSpec, string, error) {
 			obj, err := client.AppsV1beta1().StatefulSets(namespace).Patch(ctx, name, pt, data, metav1.PatchOptions{FieldManager: FieldManager})
 			if err != nil || obj == nil {
 				return nil, "", err
 			}
-			return containerResources(obj.Spec.Template.Spec.Containers), obj.ResourceVersion, nil
+			return obj.Spec.Template.Spec.DeepCopy(), obj.ResourceVersion, nil
 		}
 		return "apps/v1beta1", patchFunc(fn), nil
 	}
@@ -539,22 +539,23 @@ func (t *targetClient) PatchTemplate(ctx context.Context, resources map[string]v
 	if err != nil {
 		return false, fmt.Errorf("can't marshal template patch to JSON: %v", err)
 	}
-	returned, newRV, err := t.meta.Patch(ctx, t.clientset, types.StrategicMergePatchType, jb)
+	returnedSpec, newRV, err := t.meta.Patch(ctx, t.clientset, types.StrategicMergePatchType, jb)
 	if err != nil {
 		return false, fmt.Errorf("template patch failed: %v", err)
 	}
-	// Keep the cached template in step with what the API server persisted, so
-	// admission mutations are surfaced instead of masked, and a second
-	// PatchTemplate in the same cycle is recognized as a no-op.
+	// Keep the cached template (both TemplatePodSpec and TemplateResources) in
+	// step with what the API server persisted, so admission mutations (such as
+	// added sidecars or clamped requests) are reflected immediately.
 	if t.cachedSpec != nil {
 		if newRV != "" {
 			t.cachedSpec.ResourceVersion = newRV
 		}
-		if len(returned) > 0 {
-			t.cachedSpec.TemplateResources = returned
-			if !templateMatches(returned, resources) {
+		if returnedSpec != nil && len(returnedSpec.Containers) > 0 {
+			t.cachedSpec.TemplatePodSpec = returnedSpec
+			t.cachedSpec.TemplateResources = containerResources(returnedSpec.Containers)
+			if !templateMatches(t.cachedSpec.TemplateResources, resources) {
 				return false, fmt.Errorf("template patch was mutated on admission (desired %s, got %s)",
-					formatResourceRequests(resources), formatResourceRequests(returned))
+					formatResourceRequests(resources), formatResourceRequests(t.cachedSpec.TemplateResources))
 			}
 		} else {
 			merged := make(map[string]v1.ResourceRequirements, len(t.cachedSpec.TemplateResources))
@@ -570,6 +571,9 @@ func (t *targetClient) PatchTemplate(ctx context.Context, resources map[string]v
 				}
 			}
 			t.cachedSpec.TemplateResources = merged
+			if t.cachedSpec.TemplatePodSpec != nil {
+				t.cachedSpec.TemplatePodSpec.Containers = mergedContainerSlice(t.cachedSpec.TemplatePodSpec.Containers, resources)
+			}
 		}
 	}
 	return true, nil

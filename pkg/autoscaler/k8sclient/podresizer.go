@@ -464,7 +464,8 @@ func (r *podResizer) resizeRunningPods(ctx context.Context, target resizeTarget,
 		restartRequired := pod.Spec.NodeName != "" && needsContainerRestart(pod, desired)
 		if restartRequired {
 			recoveryResize := affectedManagedContainersStopped(pod, desired)
-			if cycle.disrupted > 0 || (!recoveryResize && traits.effectiveReplicas >= 2 && !canDisruptPod(pod, activePods, traits.effectiveReplicas, desired)) {
+			allowMissing := traits.orderedReady && !podReady(pod)
+			if cycle.disrupted > 0 || (!recoveryResize && traits.effectiveReplicas >= 2 && !canDisruptPodWithOptions(pod, activePods, traits.effectiveReplicas, desired, allowMissing)) {
 				glog.V(2).Infof("deferring restart-required /resize for pod=%s/%s until siblings are ready",
 					pod.Namespace, pod.Name)
 				continue
@@ -1343,7 +1344,9 @@ func (r *podResizer) checkDaemonSetFleetFit(
 // runtime overhead present only on the live pod.
 func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1.ResourceRequirements) v1.ResourceList {
 	if tmpl == nil {
-		return podRequests(&pod.Spec, mergedContainers(pod, desired))
+		spec := pod.Spec
+		spec.InitContainers = defaultContainerRequestsFromLimits(pod.Spec.InitContainers)
+		return podRequests(&spec, defaultContainerRequestsFromLimits(mergedContainers(pod, desired)))
 	}
 	spec := *tmpl
 	ctrs := mergedContainerSlice(tmpl.Containers, desired)
@@ -1366,11 +1369,45 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 			inits = append(inits, pod.Spec.InitContainers[i])
 		}
 	}
-	spec.InitContainers = inits
+	spec.InitContainers = defaultContainerRequestsFromLimits(inits)
+	ctrs = defaultContainerRequestsFromLimits(ctrs)
 	if len(spec.Overhead) == 0 && len(pod.Spec.Overhead) > 0 {
 		spec.Overhead = pod.Spec.Overhead
 	}
 	return podRequests(&spec, ctrs)
+}
+
+// defaultContainerRequestsFromLimits mirrors Kubernetes Pod creation defaulting
+// (pkg/apis/core/v1/defaults.go): when a container specifies a cpu or memory
+// limit without an explicit request for that resource, Kubernetes defaults the
+// request to the limit on the created Pod.
+func defaultContainerRequestsFromLimits(containers []v1.Container) []v1.Container {
+	out := make([]v1.Container, len(containers))
+	for i := range containers {
+		c := containers[i]
+		if len(c.Resources.Limits) > 0 {
+			var reqs v1.ResourceList
+			for _, name := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+				if _, exists := c.Resources.Requests[name]; exists {
+					continue
+				}
+				if limit, exists := c.Resources.Limits[name]; exists {
+					if reqs == nil {
+						reqs = make(v1.ResourceList, len(c.Resources.Requests)+2)
+						for k, v := range c.Resources.Requests {
+							reqs[k] = v.DeepCopy()
+						}
+					}
+					reqs[name] = limit.DeepCopy()
+				}
+			}
+			if reqs != nil {
+				c.Resources.Requests = reqs
+			}
+		}
+		out[i] = c
+	}
+	return out
 }
 
 // otherPodRequests returns an existing peer pod's effective cpu/memory
@@ -1828,13 +1865,14 @@ func (r *podResizer) maybeFallbackEvict(
 			return
 		}
 		if apierrors.IsNotFound(err) {
-			cycle.disrupted--
+			// Pod disappeared since LIST: keep cycle.disrupted consumed because
+			// the cycle's availability snapshot is now stale.
 			r.tracker.clear(pod.UID)
 			return
 		}
 		if apierrors.IsConflict(err) {
-			cycle.disrupted--
-			// Precondition failed (pod replaced or updated since LIST): retry next cycle.
+			// Precondition failed (pod replaced or mutated since LIST): keep
+			// cycle.disrupted consumed because the availability snapshot is stale.
 			result.Transient++
 			glog.V(2).Infof("fallback %s precondition conflict for pod=%s/%s: %v",
 				string(r.fallbackConfig.DisruptionMethod), pod.Namespace, pod.Name, err)

@@ -5361,3 +5361,202 @@ func TestOtherPodRequests_PodLevelAllocatedAndInitSidecar(t *testing.T) {
 		t.Errorf("otherPodRequests cpu = %s, want 3", q.String())
 	}
 }
+
+// TestResizeRunningPods_Eviction404Or409BlocksSiblingDisruption verifies 1.1:
+// when a targeted eviction returns 404 or 409, the availability snapshot is
+// now stale so cpvpa keeps the disruption slot consumed for the cycle and does
+// not patch a RestartContainer sibling (while non-disruptive resizes continue).
+func TestResizeRunningPods_Eviction404Or409BlocksSiblingDisruption(t *testing.T) {
+	desired := reqs(t, "100m", "256Mi")
+	oldRes := reqs(t, "100m", "128Mi")
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
+	memRestart := []v1.ContainerResizePolicy{{ResourceName: v1.ResourceMemory, RestartPolicy: v1.RestartContainer}}
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		reason metav1.StatusReason
+	}{
+		{"404 NotFound keeps disruption slot consumed", http.StatusNotFound, metav1.StatusReasonNotFound},
+		{"409 Conflict keeps disruption slot consumed", http.StatusConflict, metav1.StatusReasonConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			podA := makePod("pod-a", v1.PodRunning, append([]v1.PodCondition{readyCond}, infeasibleConds()...), desired)
+			podA.Spec.NodeName = "node-1"
+			podA.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+			podB := makePod("pod-b", v1.PodRunning, []v1.PodCondition{readyCond}, oldRes)
+			podB.Spec.NodeName = "node-2"
+			podB.Spec.Containers[0].ResizePolicy = memRestart
+			podB.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+
+			podC := makePod("pod-c", v1.PodRunning, []v1.PodCondition{readyCond}, oldRes)
+			podC.Spec.NodeName = "node-3"
+			podC.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)} // NotRequired
+
+			var resized []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podListResponse([]v1.Pod{podA, podB, podC}))
+				case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/eviction"):
+					b, _ := json.Marshal(metav1.Status{
+						TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+						Status:   metav1.StatusFailure,
+						Reason:   tc.reason,
+						Code:     int32(tc.status),
+					})
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					w.Write(b)
+				case req.Method == "PATCH" && strings.HasSuffix(req.URL.Path, "/resize"):
+					name := strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/api/v1/namespaces/test/pods/"), "/resize")
+					resized = append(resized, name)
+					resp := podC
+					resp.Spec.Containers[0].Resources = desired
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podResponse(&resp))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			rig := newResizeRig(t, server)
+			rig.pastGrace("pod-a")
+			fake := &fakeResizeTarget{
+				selector:               rig.selector,
+				namespace:              "test",
+				clientset:              rig.client,
+				selfHeals:              func(context.Context) bool { return true },
+				templateAlreadyCurrent: true,
+				podRecreatesAtDesired:  true,
+				replicas:               3,
+			}
+			r := &podResizer{
+				resizeMode:     ResizeModeInPlaceOrRecreate,
+				fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+				clock:          clock.RealClock{},
+				clientset:      rig.client,
+				tracker:        rig.tracker,
+			}
+			if _, err := r.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": desired}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			// pod-b (RestartContainer) must NOT be resized; pod-c (NotRequired) still is.
+			if len(resized) != 1 || resized[0] != "pod-c" {
+				t.Errorf("resized = %v, want [pod-c] (pod-b must be blocked after stale snapshot %d)", resized, tc.status)
+			}
+		})
+	}
+}
+
+// TestReplacementPodRequests_DefaultsRequestsFromLimits verifies 1.2:
+// limit-only containers (regular and init) default cpu/memory requests to their
+// limits when computing DaemonSet replacement fit, without mutating explicit
+// requests that are already lower than limits.
+func TestReplacementPodRequests_DefaultsRequestsFromLimits(t *testing.T) {
+	livePod := makePod("ds-a", v1.PodRunning, nil, cpuReq("100m"))
+	tmpl := &v1.PodSpec{
+		InitContainers: []v1.Container{{
+			Name: "init",
+			Resources: v1.ResourceRequirements{
+				Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("6Gi")},
+			},
+		}},
+		Containers: []v1.Container{
+			{Name: "main", Resources: cpuReq("100m")},
+			{Name: "sidecar", Resources: v1.ResourceRequirements{
+				Limits: v1.ResourceList{v1.ResourceCPU: resource.MustParse("3")},
+			}},
+			{Name: "explicit", Resources: v1.ResourceRequirements{
+				Requests: v1.ResourceList{v1.ResourceCPU: resource.MustParse("500m")},
+				Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("2")},
+			}},
+		},
+	}
+	got := replacementPodRequests(&livePod, tmpl, map[string]v1.ResourceRequirements{"main": cpuReq("2")})
+	// main(2) + sidecar(defaulted 3) + explicit(500m) = 5500m CPU; init defaulted 6Gi memory.
+	if cpu := got[v1.ResourceCPU]; cpu.Cmp(resource.MustParse("5500m")) != 0 {
+		t.Errorf("replacement cpu = %s, want 5500m", cpu.String())
+	}
+	if mem := got[v1.ResourceMemory]; mem.Cmp(resource.MustParse("6Gi")) != 0 {
+		t.Errorf("replacement memory = %s, want 6Gi", mem.String())
+	}
+}
+
+// TestResizeRunningPods_OrderedReadyStatefulSetRestartRecovery verifies 1.4:
+// on an OrderedReady OnDelete StatefulSet, a Running but NotReady db-0 needing
+// a RestartContainer resize is allowed to proceed even while db-1 is missing,
+// while a Ready db-0 or terminating sibling remains protected.
+func TestResizeRunningPods_OrderedReadyStatefulSetRestartRecovery(t *testing.T) {
+	oldRes := reqs(t, "100m", "128Mi")
+	newMem := reqs(t, "100m", "256Mi")
+	memRestart := []v1.ContainerResizePolicy{{ResourceName: v1.ResourceMemory, RestartPolicy: v1.RestartContainer}}
+	readyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
+	notReadyCond := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionFalse}
+	now := metav1.Now()
+
+	makeDB0 := func(ready bool) v1.Pod {
+		cond := notReadyCond
+		if ready {
+			cond = readyCond
+		}
+		p := makePod("db-0", v1.PodRunning, []v1.PodCondition{cond}, oldRes)
+		p.Spec.NodeName = "node-1"
+		p.Spec.Containers[0].ResizePolicy = memRestart
+		p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &oldRes)}
+		return p
+	}
+	termDB1 := makePod("db-1", v1.PodRunning, []v1.PodCondition{notReadyCond}, newMem)
+	termDB1.DeletionTimestamp = &now
+
+	for _, tc := range []struct {
+		name         string
+		pods         []v1.Pod
+		orderedReady bool
+		wantPatched  int
+	}{
+		{"OrderedReady unready db-0 with missing db-1 -> patched", []v1.Pod{makeDB0(false)}, true, 1},
+		{"OrderedReady ready db-0 with missing db-1 -> protected", []v1.Pod{makeDB0(true)}, true, 0},
+		{"OrderedReady unready db-0 with terminating db-1 -> protected", []v1.Pod{makeDB0(false), termDB1}, true, 0},
+		{"Parallel StatefulSet unready db-0 with missing db-1 -> protected", []v1.Pod{makeDB0(false)}, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patched := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podListResponse(tc.pods))
+				case req.Method == "PATCH" && strings.HasSuffix(req.URL.Path, "/resize"):
+					patched++
+					p := makeDB0(false)
+					p.Spec.Containers[0].Resources = newMem
+					w.Header().Set("Content-Type", "application/json")
+					w.Write(podResponse(&p))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			rig := newResizeRig(t, server)
+			fake := &fakeResizeTarget{
+				selector:     rig.selector,
+				namespace:    "test",
+				clientset:    rig.client,
+				replicas:     2,
+				orderedReady: tc.orderedReady,
+			}
+			r := &podResizer{resizeMode: ResizeModeInPlace, clock: clock.RealClock{}, clientset: rig.client, tracker: rig.tracker}
+			if _, err := r.resizeRunningPods(context.Background(), fake, map[string]v1.ResourceRequirements{"main": newMem}); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if patched != tc.wantPatched {
+				t.Errorf("patched = %d, want %d", patched, tc.wantPatched)
+			}
+		})
+	}
+}

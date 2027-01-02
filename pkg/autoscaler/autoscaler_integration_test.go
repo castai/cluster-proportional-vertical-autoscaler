@@ -1396,3 +1396,85 @@ func TestPollAPIServer_OnDeleteDaemonSetTemplateSidecarBlocksEviction(t *testing
 		t.Errorf("evictions=%d deletes=%d, want 0/0 (template requires 5 CPU on 4 CPU node)", rec.evictionCount(), rec.deleteCount())
 	}
 }
+
+// TestPollAPIServer_OnDeleteDaemonSetAdmissionAddedSidecarBlocksEviction
+// verifies Finding 1.3 end-to-end: when a mutating admission webhook adds a
+// 3-CPU sidecar to the DaemonSet template during PatchTemplate, the cached
+// TemplatePodSpec reflects that sidecar immediately so the same-cycle fit
+// check blocks eviction on a 4-CPU node.
+func TestPollAPIServer_OnDeleteDaemonSetAdmissionAddedSidecarBlocksEviction(t *testing.T) {
+	const cfg = `{"agent":{"requests":{"cpu":{"base":"2"}}}}`
+	ds := daemonset("agent-ds", appsv1.OnDeleteDaemonSetStrategyType, ctr("agent", "100m"))
+	livePod := directlyOwnedPod(t, "agent-ds-node1", ds, ctr("agent", "100m"))
+	livePod.Spec.NodeName = "node-1"
+	livePod.Status.ContainerStatuses = []apiv1.ContainerStatus{{
+		Name:      "agent",
+		State:     apiv1.ContainerState{Running: &apiv1.ContainerStateRunning{}},
+		Resources: nil, // unsupported node -> rejected -> fallback
+	}}
+
+	rec := &requestRecorder{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodPatch && req.URL.Path == "/apis/apps/v1/namespaces/"+testNamespace+"/daemonsets/agent-ds":
+			body, _ := io.ReadAll(req.Body)
+			rec.recordTemplatePatch(req.URL.Path, body)
+			applyTemplatePatch(ds, body)
+			// Simulate admission webhook injecting a 3-CPU sidecar on template PATCH.
+			ds.Spec.Template.Spec.Containers = append(ds.Spec.Template.Spec.Containers, ctr("injected-sidecar", "3"))
+			b, _ := json.Marshal(ds)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+			return
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nodes/node-1":
+			b, _ := json.Marshal(&apiv1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+				Status:     apiv1.NodeStatus{Allocatable: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("4"), apiv1.ResourceMemory: resource.MustParse("8Gi")}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+			return
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/pods":
+			b, _ := json.Marshal(&apiv1.PodList{Items: []apiv1.Pod{livePod}})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+			return
+		}
+		fc := fakeCluster{cores: []int{4}, target: ds, pods: []apiv1.Pod{livePod}, hasResize: true}
+		fc.handler(t, rec)(w, req)
+	}))
+	defer server.Close()
+
+	resizerClock := clocktesting.NewFakeClock(time.Now())
+	kubeconfig := writeTempKubeconfig(t, server.URL)
+	fallback := k8sclient.ResizeFallbackConfig{
+		GracePeriod:      5 * time.Minute,
+		MaxPodsPerCycle:  1,
+		DisruptionMethod: k8sclient.FallbackDisruptionEviction,
+	}
+	client, err := k8sclient.NewK8sClient(testNamespace, "daemonset/agent-ds", kubeconfig, false, k8sclient.ResizeModeInPlaceOrRecreate, fallback, "", resizerClock)
+	if err != nil {
+		t.Fatalf("NewK8sClient: %v", err)
+	}
+	var scaleCfg ScaleConfig
+	if err := json.Unmarshal([]byte(cfg), &scaleCfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	as := &AutoScaler{
+		k8sClient:     client,
+		defaultConfig: scaleCfg,
+		pollPeriod:    5 * time.Second,
+		clock:         clocktesting.NewFakeClock(time.Now()),
+		stopCh:        make(chan struct{}),
+	}
+	if err := as.pollAPIServer(context.Background()); err != nil {
+		t.Fatalf("cycle 1: %v", err)
+	}
+	resizerClock.Step(6 * time.Minute)
+	if err := as.pollAPIServer(context.Background()); err != nil {
+		t.Fatalf("cycle 2: %v", err)
+	}
+	if rec.evictionCount() != 0 || rec.deleteCount() != 0 {
+		t.Errorf("evictions=%d deletes=%d, want 0/0 (admission-added 3-CPU sidecar makes replacement 5 CPU > 4 CPU node)", rec.evictionCount(), rec.deleteCount())
+	}
+}
