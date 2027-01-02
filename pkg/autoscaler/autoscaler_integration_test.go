@@ -1478,3 +1478,114 @@ func TestPollAPIServer_OnDeleteDaemonSetAdmissionAddedSidecarBlocksEviction(t *t
 		t.Errorf("evictions=%d deletes=%d, want 0/0 (admission-added 3-CPU sidecar makes replacement 5 CPU > 4 CPU node)", rec.evictionCount(), rec.deleteCount())
 	}
 }
+
+// TestPollAPIServer_OnDeleteDaemonSetFailedTemplateSyncSuppressesFallback
+// verifies that when initial template synchronization fails (e.g. HTTP 500),
+// UpdateResources does not retry the template PATCH inside fallback (which
+// could admit a new sidecar after a pre-retry fit check already passed) and
+// suppresses fallback eviction until the next poll synchronizes the template
+// and evaluates fit against the persisted spec.
+func TestPollAPIServer_OnDeleteDaemonSetFailedTemplateSyncSuppressesFallback(t *testing.T) {
+	const cfg = `{"agent":{"requests":{"cpu":{"base":"2"}}}}`
+	ds := daemonset("agent-ds", appsv1.OnDeleteDaemonSetStrategyType, ctr("agent", "100m"))
+	livePod := directlyOwnedPod(t, "agent-ds-node1", ds, ctr("agent", "100m"))
+	livePod.Spec.NodeName = "node-1"
+	livePod.Status.ContainerStatuses = []apiv1.ContainerStatus{{
+		Name:      "agent",
+		State:     apiv1.ContainerState{Running: &apiv1.ContainerStateRunning{}},
+		Resources: nil, // unsupported node -> rejected -> fallback
+	}}
+
+	rec := &requestRecorder{}
+	var templateAttempts int
+	failNextTemplatePatch := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodPatch && req.URL.Path == "/apis/apps/v1/namespaces/"+testNamespace+"/daemonsets/agent-ds":
+			templateAttempts++
+			body, _ := io.ReadAll(req.Body)
+			rec.recordTemplatePatch(req.URL.Path, body)
+			if failNextTemplatePatch {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			applyTemplatePatch(ds, body)
+			// Admission adds a 3-CPU sidecar when the patch eventually succeeds.
+			ds.Spec.Template.Spec.Containers = append(ds.Spec.Template.Spec.Containers, ctr("injected-sidecar", "3"))
+			b, _ := json.Marshal(ds)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+			return
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/nodes/node-1":
+			b, _ := json.Marshal(&apiv1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+				Status:     apiv1.NodeStatus{Allocatable: apiv1.ResourceList{apiv1.ResourceCPU: resource.MustParse("4"), apiv1.ResourceMemory: resource.MustParse("8Gi")}},
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+			return
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/pods":
+			b, _ := json.Marshal(&apiv1.PodList{Items: []apiv1.Pod{livePod}})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(b)
+			return
+		}
+		fc := fakeCluster{cores: []int{4}, target: ds, pods: []apiv1.Pod{livePod}, hasResize: true}
+		fc.handler(t, rec)(w, req)
+	}))
+	defer server.Close()
+
+	resizerClock := clocktesting.NewFakeClock(time.Now())
+	kubeconfig := writeTempKubeconfig(t, server.URL)
+	fallback := k8sclient.ResizeFallbackConfig{
+		GracePeriod:      5 * time.Minute,
+		MaxPodsPerCycle:  1,
+		DisruptionMethod: k8sclient.FallbackDisruptionEviction,
+	}
+	client, err := k8sclient.NewK8sClient(testNamespace, "daemonset/agent-ds", kubeconfig, false, k8sclient.ResizeModeInPlaceOrRecreate, fallback, "", resizerClock)
+	if err != nil {
+		t.Fatalf("NewK8sClient: %v", err)
+	}
+	var scaleCfg ScaleConfig
+	if err := json.Unmarshal([]byte(cfg), &scaleCfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	as := &AutoScaler{
+		k8sClient:     client,
+		defaultConfig: scaleCfg,
+		pollPeriod:    5 * time.Second,
+		clock:         clocktesting.NewFakeClock(time.Now()),
+		stopCh:        make(chan struct{}),
+	}
+
+	// Cycle 1: template patch fails; pod rejection clock starts.
+	if err := as.pollAPIServer(context.Background()); err == nil {
+		t.Fatalf("cycle 1: expected template patch error, got nil")
+	}
+	if templateAttempts != 1 {
+		t.Fatalf("cycle 1: templateAttempts = %d, want 1", templateAttempts)
+	}
+
+	// Cycle 2 (past grace): initial template patch fails with 500; fallback
+	// must NOT retry the template PATCH or evict in the same cycle.
+	resizerClock.Step(6 * time.Minute)
+	if err := as.pollAPIServer(context.Background()); err == nil {
+		t.Fatalf("cycle 2: expected template patch error, got nil")
+	}
+	if templateAttempts != 2 {
+		t.Errorf("cycle 2: templateAttempts = %d, want 2 (must not retry failed template PATCH inside fallback)", templateAttempts)
+	}
+	if rec.evictionCount() != 0 || rec.deleteCount() != 0 {
+		t.Errorf("cycle 2: evictions=%d deletes=%d, want 0/0", rec.evictionCount(), rec.deleteCount())
+	}
+
+	// Cycle 3: template patch succeeds and admission injects 3-CPU sidecar;
+	// fresh fit check sees 5 CPU > 4 CPU node and still blocks eviction.
+	failNextTemplatePatch = false
+	if err := as.pollAPIServer(context.Background()); err != nil {
+		t.Fatalf("cycle 3: unexpected error: %v", err)
+	}
+	if rec.evictionCount() != 0 || rec.deleteCount() != 0 {
+		t.Errorf("cycle 3: evictions=%d deletes=%d, want 0/0 (5 CPU replacement does not fit 4 CPU node)", rec.evictionCount(), rec.deleteCount())
+	}
+}

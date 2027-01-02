@@ -470,7 +470,8 @@ type targetClient struct {
 	clientset kubernetes.Interface
 	dryRun    bool
 
-	cachedSpec *targetSpec
+	cachedSpec         *targetSpec
+	templateSyncFailed bool
 	// rsCache caches, per ReplicaSet name, its UID, Deployment ownership, and
 	// template resources. A targetClient lives for one cycle.
 	rsCache map[string]rsInfo
@@ -819,17 +820,18 @@ func (t *targetClient) Observe(ctx context.Context, desired map[string]v1.Resour
 		return nil, fmt.Errorf("get owned pods: %w", err)
 	}
 	return &workloadSnapshot{
-		SelfHealing:       spec.IsSelfHealing,
-		RecreatesNew:      spec.RecreatesAtNewSize,
-		NodeBound:         strings.EqualFold(t.meta.Kind, "daemonset"),
-		OrderedReady:      spec.OrderedReady,
-		Replicas:          spec.Replicas,
-		TemplatePodSpec:   spec.TemplatePodSpec,
-		TemplateResources: spec.TemplateResources,
-		RolloutInProgress: spec.RolloutInProgress,
-		Pods:              pods,
-		isDeployment:      strings.EqualFold(t.meta.Kind, "deployment"),
-		rsCache:           t.rsCache,
+		SelfHealing:        spec.IsSelfHealing,
+		RecreatesNew:       spec.RecreatesAtNewSize,
+		NodeBound:          strings.EqualFold(t.meta.Kind, "daemonset"),
+		OrderedReady:       spec.OrderedReady,
+		Replicas:           spec.Replicas,
+		TemplatePodSpec:    spec.TemplatePodSpec,
+		TemplateResources:  spec.TemplateResources,
+		TemplateSyncFailed: t.templateSyncFailed,
+		RolloutInProgress:  spec.RolloutInProgress,
+		Pods:               pods,
+		isDeployment:       strings.EqualFold(t.meta.Kind, "deployment"),
+		rsCache:            t.rsCache,
 	}, nil
 }
 
@@ -963,6 +965,7 @@ func (k *k8sClient) UpdateResources(ctx context.Context, resources map[string]v1
 	var templateErr error
 	if spec.TemplatePatchSafe {
 		if _, _, err := target.PatchTemplate(ctx, resources); err != nil {
+			target.templateSyncFailed = true
 			templateErr = fmt.Errorf("template patch: %w", err)
 		}
 	}

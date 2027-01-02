@@ -17,11 +17,13 @@ package k8sclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +34,8 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/version"
 	clientset "k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/utils/clock"
@@ -5555,6 +5559,324 @@ func TestResizeRunningPods_OrderedReadyStatefulSetRestartRecovery(t *testing.T) 
 			}
 			if patched != tc.wantPatched {
 				t.Errorf("patched = %d, want %d", patched, tc.wantPatched)
+			}
+		})
+	}
+}
+
+// TestResizeRunningPods_NonRestartingResizeTransientBlocksSiblingDisruption
+// verifies that when a non-restarting /resize PATCH hits 404, 409, or a UID
+// immutability error, the cycle's availability snapshot is marked stale so
+// subsequent restart-required resizes, targeted evictions, and deferred
+// rollouts are blocked in the same cycle while non-disruptive resizes continue
+// and a fresh cycle restores eligibility.
+func TestResizeRunningPods_NonRestartingResizeTransientBlocksSiblingDisruption(t *testing.T) {
+	desired := map[string]v1.ResourceRequirements{"main": reqs(t, "100m", "256Mi")}
+	memRestart := []v1.ContainerResizePolicy{
+		{ResourceName: v1.ResourceCPU, RestartPolicy: v1.NotRequired},
+		{ResourceName: v1.ResourceMemory, RestartPolicy: v1.RestartContainer},
+	}
+	makeReady := func(name, cpu, mem string, conds []v1.PodCondition) v1.Pod {
+		r := reqs(t, cpu, mem)
+		p := makePod(name, v1.PodRunning, conds, r)
+		p.Spec.NodeName = "node-1"
+		p.ResourceVersion = "10"
+		p.Spec.Containers[0].ResizePolicy = memRestart
+		p.Status.Conditions = append(p.Status.Conditions, v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue})
+		p.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &r)}
+		return p
+	}
+
+	writeStatus := func(w http.ResponseWriter, code int, msg string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		b, _ := json.Marshal(&metav1.Status{
+			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+			Status:   metav1.StatusFailure,
+			Code:     int32(code),
+			Reason:   map[int]metav1.StatusReason{404: metav1.StatusReasonNotFound, 409: metav1.StatusReasonConflict, 422: metav1.StatusReasonInvalid}[code],
+			Message:  msg,
+		})
+		w.Write(b)
+	}
+
+	t.Run("404_and_422_uid_mismatch_block_sibling_restart_but_allow_non_disruptive", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			code int
+			msg  string
+		}{
+			{"404", http.StatusNotFound, "pod not found"},
+			{"409", http.StatusConflict, "resourceVersion conflict"},
+			{"422_uid_immutable", http.StatusUnprocessableEntity, "Pod \"pod-a\" is invalid: metadata.uid: Invalid value: \"pod-a\": field is immutable"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				podA := makeReady("pod-a", "50m", "256Mi", nil)  // CPU-only (non-restarting)
+				podB := makeReady("pod-b", "100m", "128Mi", nil) // memory (RestartContainer)
+				podC := makeReady("pod-c", "50m", "256Mi", nil)  // CPU-only (non-restarting)
+				var patched []string
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					switch {
+					case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+						w.Header().Set("Content-Type", "application/json")
+						w.Write(podListResponse([]v1.Pod{podA, podB, podC}))
+					case req.Method == "PATCH" && req.URL.Path == "/api/v1/namespaces/test/pods/pod-a/resize":
+						writeStatus(w, tc.code, tc.msg)
+					case req.Method == "PATCH" && strings.HasSuffix(req.URL.Path, "/resize"):
+						parts := strings.Split(req.URL.Path, "/")
+						name := parts[len(parts)-2]
+						patched = append(patched, name)
+						p := makeReady(name, "100m", "256Mi", nil)
+						w.Header().Set("Content-Type", "application/json")
+						w.Write(podResponse(&p))
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer server.Close()
+
+				rig := newResizeRig(t, server)
+				fake := &fakeResizeTarget{selector: rig.selector, namespace: "test", clientset: rig.client, replicas: 3}
+				r := &podResizer{resizeMode: ResizeModeInPlace, clock: clock.RealClock{}, clientset: rig.client, tracker: rig.tracker}
+				res, err := r.resizeRunningPods(context.Background(), fake, desired)
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if res.Transient != 1 {
+					t.Errorf("Transient = %d, want 1", res.Transient)
+				}
+				// pod-b (RestartContainer) must be blocked; pod-c (non-disruptive CPU) must proceed.
+				if len(patched) != 1 || patched[0] != "pod-c" {
+					t.Errorf("patched = %v, want [pod-c]", patched)
+				}
+			})
+		}
+	})
+
+	t.Run("409_blocks_targeted_eviction_and_404_blocks_deferred_rollout", func(t *testing.T) {
+		for _, tc := range []struct {
+			name                  string
+			code                  int
+			podRecreatesAtDesired bool
+		}{
+			{"409_blocks_targeted_eviction", http.StatusConflict, true},
+			{"404_blocks_deferred_rollout", http.StatusNotFound, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				podA := makeReady("pod-a", "50m", "256Mi", nil) // CPU-only non-restarting
+				podB := makeReady("pod-b", "100m", "256Mi", infeasibleConds())
+				actualB := reqs(t, "100m", "128Mi")
+				podB.Status.ContainerStatuses = []v1.ContainerStatus{runningStatus("main", &actualB)}
+
+				evictions := 0
+				templatePatches := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					switch {
+					case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+						w.Header().Set("Content-Type", "application/json")
+						w.Write(podListResponse([]v1.Pod{podA, podB}))
+					case req.Method == "PATCH" && req.URL.Path == "/api/v1/namespaces/test/pods/pod-a/resize":
+						writeStatus(w, tc.code, "stale pod")
+					case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/eviction"):
+						evictions++
+						w.WriteHeader(http.StatusCreated)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer server.Close()
+
+				rig := newResizeRig(t, server)
+				rig.pastGrace("pod-b")
+				fake := &fakeResizeTarget{
+					selector:              rig.selector,
+					namespace:             "test",
+					clientset:             rig.client,
+					replicas:              2,
+					selfHeals:             func(context.Context) bool { return true },
+					podRecreatesAtDesired: tc.podRecreatesAtDesired,
+					patcher: func(map[string]v1.ResourceRequirements) error {
+						templatePatches++
+						return nil
+					},
+				}
+				r := &podResizer{
+					resizeMode:     ResizeModeInPlaceOrRecreate,
+					fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+					clock:          clock.RealClock{},
+					clientset:      rig.client,
+					tracker:        rig.tracker,
+				}
+				if _, err := r.resizeRunningPods(context.Background(), fake, desired); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if evictions != 0 || templatePatches != 0 {
+					t.Errorf("evictions=%d templatePatches=%d, want 0/0", evictions, templatePatches)
+				}
+			})
+		}
+	})
+}
+
+// TestReplacementPodRequests_InjectedRestartableInitSidecarOrder verifies that
+// live-only admission-injected restartable init containers (native sidecars)
+// are conservatively placed ahead of template init containers so their
+// resource consumption counts alongside subsequent ordinary init containers.
+func TestReplacementPodRequests_InjectedRestartableInitSidecarOrder(t *testing.T) {
+	always := v1.ContainerRestartPolicyAlways
+	desired := map[string]v1.ResourceRequirements{"agent": cpuReq("1")}
+
+	t.Run("injected_sidecar_before_increased_ordinary_init", func(t *testing.T) {
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				InitContainers: []v1.Container{
+					{Name: "injected-proxy", RestartPolicy: &always, Resources: cpuReq("1")},
+					{Name: "setup", Resources: cpuReq("2")},
+				},
+				Containers: []v1.Container{{Name: "agent", Resources: cpuReq("1")}},
+			},
+		}
+		tmpl := &v1.PodSpec{
+			InitContainers: []v1.Container{
+				{Name: "setup", Resources: cpuReq("4")},
+			},
+			Containers: []v1.Container{{Name: "agent", Resources: cpuReq("1")}},
+		}
+		got := replacementPodRequests(pod, tmpl, desired)
+		cpu := got[v1.ResourceCPU]
+		if cpu.Cmp(resource.MustParse("5")) != 0 {
+			t.Errorf("replacement cpu = %s, want 5 (1 injected sidecar + 4 setup init)", cpu.String())
+		}
+	})
+
+	t.Run("multiple_injected_sidecars_before_ordinary_init", func(t *testing.T) {
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				InitContainers: []v1.Container{
+					{Name: "injected-a", RestartPolicy: &always, Resources: cpuReq("1")},
+					{Name: "injected-b", RestartPolicy: &always, Resources: cpuReq("500m")},
+					{Name: "setup", Resources: cpuReq("2")},
+				},
+				Containers: []v1.Container{{Name: "agent", Resources: cpuReq("1")}},
+			},
+		}
+		tmpl := &v1.PodSpec{
+			InitContainers: []v1.Container{{Name: "setup", Resources: cpuReq("3")}},
+			Containers:     []v1.Container{{Name: "agent", Resources: cpuReq("1")}},
+		}
+		got := replacementPodRequests(pod, tmpl, desired)
+		cpu := got[v1.ResourceCPU]
+		if cpu.Cmp(resource.MustParse("4500m")) != 0 {
+			t.Errorf("replacement cpu = %s, want 4500m", cpu.String())
+		}
+	})
+
+	t.Run("template_ordinary_init_before_template_sidecar_retains_accounting", func(t *testing.T) {
+		tmpl := &v1.PodSpec{
+			InitContainers: []v1.Container{
+				{Name: "setup", Resources: cpuReq("3")},
+				{Name: "tmpl-sidecar", RestartPolicy: &always, Resources: cpuReq("1")},
+			},
+			Containers: []v1.Container{{Name: "agent", Resources: cpuReq("1")}},
+		}
+		pod := &v1.Pod{Spec: *tmpl.DeepCopy()}
+		got := replacementPodRequests(pod, tmpl, desired)
+		cpu := got[v1.ResourceCPU]
+		if cpu.Cmp(resource.MustParse("3")) != 0 {
+			t.Errorf("replacement cpu = %s, want 3 (setup=3 > steady=2)", cpu.String())
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// resolveResizeMode tests
+// ---------------------------------------------------------------------------
+
+// discoveryServer serves /version and /api/v1. The first `failures` /version
+// calls (or all of them, with failures < 0) return 500.
+func discoveryServer(t *testing.T, failures int32, gitVersion string, hasResize bool) (*httptest.Server, *int32) {
+	t.Helper()
+	var calls int32
+	writeJSON := func(w http.ResponseWriter, obj interface{}) {
+		b, _ := json.Marshal(obj)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(b)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/version":
+			n := atomic.AddInt32(&calls, 1)
+			if failures < 0 || n <= failures {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			writeJSON(w, &version.Info{GitVersion: gitVersion})
+		case "/api/v1":
+			resources := []metav1.APIResource{{Name: "pods", Namespaced: true, Kind: "Pod"}}
+			if hasResize {
+				resources = append(resources, metav1.APIResource{Name: "pods/resize", Namespaced: true, Kind: "Pod"})
+			}
+			writeJSON(w, &metav1.APIResourceList{GroupVersion: "v1", APIResources: resources})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server, &calls
+}
+
+// TestResolveResizeMode covers F5: a transient discovery failure must not lock
+// InPlaceOrRecreate into Recreate; only a definitive "unsupported" answer
+// degrades it, and that answer is not retried.
+func TestResolveResizeMode(t *testing.T) {
+	fast := wait.Backoff{Duration: time.Millisecond, Factor: 1, Steps: 4}
+
+	for _, tc := range []struct {
+		name         string
+		mode         ResizeMode
+		failures     int32 // -1: always fail
+		gitVersion   string
+		hasResize    bool
+		wantMode     ResizeMode
+		wantErr      bool
+		wantErrIs    error
+		wantAttempts int32
+	}{
+		{name: "transient errors then supported", mode: ResizeModeInPlaceOrRecreate, failures: 2, gitVersion: "v1.34.0", hasResize: true,
+			wantMode: ResizeModeInPlaceOrRecreate, wantAttempts: 3},
+		{name: "discovery keeps failing: error, not degraded", mode: ResizeModeInPlaceOrRecreate, failures: -1, gitVersion: "v1.34.0", hasResize: true,
+			wantErr: true, wantAttempts: 4},
+		{name: "no subresource: degraded without retrying", mode: ResizeModeInPlaceOrRecreate, gitVersion: "v1.34.0", hasResize: false,
+			wantMode: ResizeModeRecreate, wantAttempts: 1},
+		{name: "1.32 server: degraded", mode: ResizeModeInPlaceOrRecreate, gitVersion: "v1.32.4-gke.100", hasResize: true,
+			wantMode: ResizeModeRecreate, wantAttempts: 1},
+		{name: "InPlace on unsupported cluster fails fast", mode: ResizeModeInPlace, gitVersion: "v1.34.0", hasResize: false,
+			wantErr: true, wantErrIs: ErrResizeUnsupported, wantAttempts: 1},
+		{name: "InPlace survives transient errors", mode: ResizeModeInPlace, failures: 1, gitVersion: "v1.33.1", hasResize: true,
+			wantMode: ResizeModeInPlace, wantAttempts: 2},
+		{name: "Recreate skips discovery", mode: ResizeModeRecreate, failures: -1,
+			wantMode: ResizeModeRecreate, wantAttempts: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, calls := discoveryServer(t, tc.failures, tc.gitVersion, tc.hasResize)
+			got, err := resolveResizeMode(newResizeTestClient(server), tc.mode, fast)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("mode=%s err=nil, want an error", got)
+				}
+				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+					t.Errorf("err = %v, want errors.Is %v", err, tc.wantErrIs)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if got != tc.wantMode {
+					t.Errorf("mode = %s, want %s", got, tc.wantMode)
+				}
+			}
+			if n := atomic.LoadInt32(calls); n != tc.wantAttempts {
+				t.Errorf("/version calls = %d, want %d", n, tc.wantAttempts)
 			}
 		})
 	}

@@ -163,15 +163,16 @@ const (
 // workloadSnapshot captures the observed state of the target workload for a
 // single reconciliation cycle.
 type workloadSnapshot struct {
-	SelfHealing       bool
-	RecreatesNew      bool
-	NodeBound         bool
-	OrderedReady      bool
-	Replicas          int32
-	TemplatePodSpec   *v1.PodSpec
-	TemplateResources map[string]v1.ResourceRequirements
-	RolloutInProgress bool
-	Pods              []v1.Pod
+	SelfHealing        bool
+	RecreatesNew       bool
+	NodeBound          bool
+	OrderedReady       bool
+	Replicas           int32
+	TemplatePodSpec    *v1.PodSpec
+	TemplateResources  map[string]v1.ResourceRequirements
+	TemplateSyncFailed bool
+	RolloutInProgress  bool
+	Pods               []v1.Pod
 
 	isDeployment bool
 	rsCache      map[string]rsInfo
@@ -254,12 +255,13 @@ type resizeCycle struct {
 	hasProtectedConflict bool
 
 	// Disruption budget and per-cycle caches.
-	evicted         int              // completed evictions/deletes this cycle (vs MaxPodsPerCycle)
-	disrupted       int              // disruptive operations attempted this cycle (restart /resize, eviction/delete, rollout)
-	templatePatched bool             // whether PatchTemplate already mutated the template this cycle
-	pendingRollout  []pendingRollout // self-healing pods awaiting deferred workload-wide template rollout
-	fleetChecked    bool             // whether RollingUpdate DaemonSet fleet fit was already assessed this cycle
-	fleetReason     string           // non-empty if the fleet fit check failed or found an unfit node
+	evicted           int              // completed evictions/deletes this cycle (vs MaxPodsPerCycle)
+	disrupted         int              // disruptive operations attempted this cycle (restart /resize, eviction/delete, rollout)
+	availabilityStale bool             // set when any pod write observes 404/409/UID mismatch, invalidating the LIST snapshot
+	templatePatched   bool             // whether PatchTemplate already mutated the template this cycle
+	pendingRollout    []pendingRollout // self-healing pods awaiting deferred workload-wide template rollout
+	fleetChecked      bool             // whether RollingUpdate DaemonSet fleet fit was already assessed this cycle
+	fleetReason       string           // non-empty if the fleet fit check failed or found an unfit node
 
 	result resizeResult
 }
@@ -535,6 +537,10 @@ func (c *resizeCycle) reconcilePod(ctx context.Context, pod *v1.Pod) {
 	)
 	if patchErr != nil {
 		if apierrors.IsNotFound(patchErr) || apierrors.IsConflict(patchErr) || isUIDImmutableError(patchErr) {
+			// A pod disappeared, was replaced, or changed since LIST: the
+			// cycle's availability snapshot is no longer reliable for any
+			// subsequent disruptive action (restart, eviction, or rollout).
+			c.availabilityStale = true
 			c.result.Transient++
 			glog.V(2).Infof("resize patch transient error for pod=%s/%s: %v",
 				pod.Namespace, pod.Name, patchErr)
@@ -928,6 +934,9 @@ func podHasUnresolvedRestart(pod *v1.Pod, desired map[string]v1.ResourceRequirem
 // governing RestartContainer resizes, direct fallback evictions/deletes, and
 // deferred workload-wide rollouts.
 func (c *resizeCycle) canDisrupt(pod *v1.Pod, kind disruptionKind) bool {
+	if c.availabilityStale {
+		return false
+	}
 	switch kind {
 	case disruptionRestart:
 		if c.disrupted > 0 {
@@ -1418,15 +1427,30 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 		}
 	}
 	initNames := make(map[string]bool, len(tmpl.InitContainers))
-	inits := append([]v1.Container(nil), tmpl.InitContainers...)
-	for i := range inits {
-		initNames[inits[i].Name] = true
+	for i := range tmpl.InitContainers {
+		initNames[tmpl.InitContainers[i].Name] = true
 	}
+	// Preserve conservative initialization ordering for admission-injected
+	// native sidecars (initContainers with restartPolicy=Always): prepending
+	// live-only restartable sidecars before template init containers ensures
+	// they count alongside subsequent ordinary init containers, matching
+	// webhooks that inject sidecars ahead of setup init containers.
+	var injectedSidecars, otherInjected []v1.Container
 	for i := range pod.Spec.InitContainers {
-		if !initNames[pod.Spec.InitContainers[i].Name] {
-			inits = append(inits, pod.Spec.InitContainers[i])
+		ctr := pod.Spec.InitContainers[i]
+		if initNames[ctr.Name] {
+			continue
+		}
+		if ctr.RestartPolicy != nil && *ctr.RestartPolicy == v1.ContainerRestartPolicyAlways {
+			injectedSidecars = append(injectedSidecars, ctr)
+		} else {
+			otherInjected = append(otherInjected, ctr)
 		}
 	}
+	inits := make([]v1.Container, 0, len(injectedSidecars)+len(tmpl.InitContainers)+len(otherInjected))
+	inits = append(inits, injectedSidecars...)
+	inits = append(inits, tmpl.InitContainers...)
+	inits = append(inits, otherInjected...)
 	spec.InitContainers = defaultContainerRequestsFromLimits(inits)
 	ctrs = defaultContainerRequestsFromLimits(ctrs)
 	if len(spec.Overhead) == 0 && len(pod.Spec.Overhead) > 0 {
@@ -1801,6 +1825,14 @@ func (c *resizeCycle) maybeFallback(ctx context.Context, pod *v1.Pod, age time.D
 		return
 
 	case replacementDirect:
+		if !c.snap.SelfHealing && c.snap.TemplateSyncFailed {
+			// Initial template sync already failed earlier in this cycle: do
+			// not retry the template PATCH or disrupt pods based on a
+			// pre-retry fit check; the next poll will sync and re-evaluate.
+			glog.V(2).Infof("deferring direct fallback for pod=%s/%s: template sync failed earlier this cycle",
+				pod.Namespace, pod.Name)
+			return
+		}
 		// Any direct disruption of a node-bound pod (OnDelete DaemonSet) is
 		// only safe if the replacement fits on the same node.
 		if c.snap.NodeBound {
@@ -1835,6 +1867,7 @@ func (c *resizeCycle) maybeFallback(ctx context.Context, pod *v1.Pod, age time.D
 			// disrupting the pod. Reserve the disruption slot before calling
 			// ensureTemplate so an ambiguous template failure does not leave
 			// disruption budget available to later pods.
+			prevSpec := c.snap.TemplatePodSpec
 			c.disrupted++
 			if _, err := c.ensureTemplate(ctx); err != nil {
 				glog.Errorf("fallback: template patch failed, not recreating pod=%s/%s this cycle: %v",
@@ -1845,6 +1878,25 @@ func (c *resizeCycle) maybeFallback(ctx context.Context, pod *v1.Pod, age time.D
 			// Template update succeeded for a non-self-healing target (does not
 			// roll pods on its own); release before reserving for eviction below.
 			c.disrupted--
+			// If ensureTemplate returned a different persisted template spec
+			// (e.g. admission added a sidecar when called outside UpdateResources),
+			// re-verify node fit before disrupting a node-bound pod.
+			if c.snap.NodeBound && c.snap.TemplatePodSpec != prevSpec {
+				reason := ""
+				if fits, detail, err := r.replacementFits(ctx, pod, c.snap.TemplatePodSpec, c.desired, c.now); err != nil {
+					reason = fmt.Sprintf("could not check that the replacement fits node %q: %v", pod.Spec.NodeName, err)
+				} else if !fits {
+					reason = detail
+				}
+				if reason != "" {
+					c.result.FallbackSkippedNodeBound++
+					if r.tracker.firstWarning(pod.UID, "fallback-skip") {
+						logWarningf("pod=%s/%s not resized for %s, but not recreating it on node-bound target: %s (desired %s)",
+							pod.Namespace, pod.Name, age, reason, formatResourceRequests(c.desired))
+					}
+					return
+				}
+			}
 		}
 		c.disruptPod(ctx, pod, age)
 	}
@@ -1881,14 +1933,16 @@ func (c *resizeCycle) disruptPod(ctx context.Context, pod *v1.Pod, age time.Dura
 			return
 		}
 		if apierrors.IsNotFound(err) {
-			// Pod disappeared since LIST: keep c.disrupted consumed because
-			// the cycle's availability snapshot is now stale.
+			// Pod disappeared since LIST: mark availability stale and keep
+			// c.disrupted consumed.
+			c.availabilityStale = true
 			r.tracker.clear(pod.UID)
 			return
 		}
 		if apierrors.IsConflict(err) {
-			// Precondition failed (pod replaced or mutated since LIST): keep
-			// c.disrupted consumed because the availability snapshot is stale.
+			// Precondition failed (pod replaced or mutated since LIST): mark
+			// availability stale and keep c.disrupted consumed.
+			c.availabilityStale = true
 			c.result.Transient++
 			glog.V(2).Infof("fallback %s precondition conflict for pod=%s/%s: %v",
 				string(r.fallbackConfig.DisruptionMethod), pod.Namespace, pod.Name, err)
@@ -1923,17 +1977,22 @@ func (c *resizeCycle) executePendingRollout(ctx context.Context) {
 		}
 		return
 	}
+	if c.snap.NodeBound && c.someDoNotFit {
+		const reason = "a rollout would also replace pods the kubelet reported as not fitting their node"
+		for _, pr := range c.pendingRollout {
+			c.result.FallbackSkippedNodeBound++
+			if r.tracker.firstWarning(pr.pod.UID, "fallback-skip") {
+				logWarningf("pod=%s/%s not resized for %s, but not recreating it on node-bound target: %s (desired %s)",
+					pr.pod.Namespace, pr.pod.Name, pr.age, reason, formatResourceRequests(c.desired))
+			}
+		}
+		return
+	}
 	if !c.canDisrupt(nil, disruptionRollout) {
 		return
 	}
 	if c.snap.NodeBound {
-		reason := ""
-		if c.someDoNotFit {
-			reason = "a rollout would also replace pods the kubelet reported as not fitting their node"
-		} else {
-			reason = c.checkDaemonSetFleetFit(ctx)
-		}
-		if reason != "" {
+		if reason := c.checkDaemonSetFleetFit(ctx); reason != "" {
 			for _, pr := range c.pendingRollout {
 				c.result.FallbackSkippedNodeBound++
 				if r.tracker.firstWarning(pr.pod.UID, "fallback-skip") {
