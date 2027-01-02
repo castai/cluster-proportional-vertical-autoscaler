@@ -5788,6 +5788,159 @@ func TestReplacementPodRequests_InjectedRestartableInitSidecarOrder(t *testing.T
 	})
 }
 
+// TestReplacementPodRequests_AdmissionDefaultedLiveRequests verifies that
+// replacementPodRequests conservatively retains live pod requests (e.g.
+// populated by a namespace LimitRange) when the workload template leaves a
+// cpu/memory dimension unspecified, while letting explicit template requests
+// and limits take precedence. It also covers both OnDelete and RollingUpdate
+// DaemonSet fallback paths.
+func TestReplacementPodRequests_AdmissionDefaultedLiveRequests(t *testing.T) {
+	t.Run("unmanaged_sidecar_and_init_admission_defaulted_requests_retained", func(t *testing.T) {
+		desired := map[string]v1.ResourceRequirements{"agent": cpuReq("2")}
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				InitContainers: []v1.Container{{Name: "init", Resources: cpuReq("4")}},
+				Containers: []v1.Container{
+					{Name: "agent", Resources: cpuReq("100m")},
+					{Name: "sidecar", Resources: cpuReq("3")},
+				},
+			},
+		}
+		tmpl := &v1.PodSpec{
+			InitContainers: []v1.Container{{Name: "init"}}, // LimitRange defaults cpu=4 on admission
+			Containers: []v1.Container{
+				{Name: "agent", Resources: cpuReq("100m")},
+				{Name: "sidecar"}, // LimitRange defaults cpu=3 on admission
+			},
+		}
+		got := replacementPodRequests(pod, tmpl, desired)
+		cpu := got[v1.ResourceCPU]
+		if cpu.Cmp(resource.MustParse("5")) != 0 {
+			t.Errorf("replacement cpu = %s, want 5 (2 desired agent + 3 defaulted sidecar > 4 defaulted init)", cpu.String())
+		}
+
+		// When init container's defaulted request exceeds steady-state (2+1=3), init peak wins.
+		pod.Spec.Containers[1].Resources = cpuReq("1")
+		got = replacementPodRequests(pod, tmpl, desired)
+		cpu = got[v1.ResourceCPU]
+		if cpu.Cmp(resource.MustParse("4")) != 0 {
+			t.Errorf("replacement cpu = %s, want 4 (defaulted init=4 > steady=3)", cpu.String())
+		}
+	})
+
+	t.Run("explicit_template_reduction_takes_precedence_over_larger_live_request", func(t *testing.T) {
+		desired := map[string]v1.ResourceRequirements{"agent": cpuReq("2")}
+		pod := &v1.Pod{
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{
+					{Name: "agent", Resources: cpuReq("100m")},
+					{Name: "sidecar", Resources: cpuReq("3")},
+				},
+			},
+		}
+		tmpl := &v1.PodSpec{
+			Containers: []v1.Container{
+				{Name: "agent", Resources: cpuReq("100m")},
+				{Name: "sidecar", Resources: cpuReq("500m")}, // explicitly reduced in template
+			},
+		}
+		got := replacementPodRequests(pod, tmpl, desired)
+		cpu := got[v1.ResourceCPU]
+		if cpu.Cmp(resource.MustParse("2500m")) != 0 {
+			t.Errorf("replacement cpu = %s, want 2500m (explicit template 500m must win over live 3)", cpu.String())
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		selfHeals bool
+	}{
+		{"OnDelete_DaemonSet_skips_eviction", false},
+		{"RollingUpdate_DaemonSet_skips_rollout", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := map[string]v1.ResourceRequirements{"agent": cpuReq("2")}
+			pod := makePod("ds-a", v1.PodRunning, nil, cpuReq("100m"))
+			pod.Spec.NodeName = "node-1"
+			pod.Spec.Containers = []v1.Container{
+				{Name: "agent", Resources: cpuReq("100m")},
+				{Name: "sidecar", Resources: cpuReq("3")}, // admission-defaulted via LimitRange
+			}
+			pod.Status.ContainerStatuses = []v1.ContainerStatus{{
+				Name:      "agent",
+				State:     v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+				Resources: nil, // unsupported node -> rejected -> fallback
+			}}
+			tmpl := &v1.PodSpec{
+				Containers: []v1.Container{
+					{Name: "agent", Resources: cpuReq("100m")},
+					{Name: "sidecar"}, // unspecified in template
+				},
+			}
+
+			evictions := 0
+			templatePatches := 0
+			node := v1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+				Status:     v1.NodeStatus{Allocatable: v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")}},
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+					w.Write(podListResponse([]v1.Pod{pod}))
+				case req.Method == "GET" && req.URL.Path == "/api/v1/nodes/node-1":
+					b, _ := json.Marshal(&node)
+					w.Write(b)
+				case req.Method == "GET" && req.URL.Path == "/api/v1/nodes":
+					b, _ := json.Marshal(&v1.NodeList{Items: []v1.Node{node}})
+					w.Write(b)
+				case req.Method == "GET" && req.URL.Path == "/api/v1/pods":
+					w.Write(podListResponse([]v1.Pod{pod}))
+				case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/eviction"):
+					evictions++
+					w.WriteHeader(http.StatusCreated)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			rig := newResizeRig(t, server)
+			rig.pastGrace("ds-a")
+			fake := &fakeResizeTarget{
+				selector:        rig.selector,
+				namespace:       "test",
+				clientset:       rig.client,
+				nodeBound:       true,
+				selfHeals:       func(context.Context) bool { return tc.selfHeals },
+				templatePodSpec: tmpl,
+				patcher: func(map[string]v1.ResourceRequirements) error {
+					templatePatches++
+					return nil
+				},
+			}
+			r := &podResizer{
+				resizeMode:     ResizeModeInPlaceOrRecreate,
+				fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+				clock:          clock.RealClock{},
+				clientset:      rig.client,
+				tracker:        rig.tracker,
+			}
+			res, err := r.resizeRunningPods(context.Background(), fake, desired)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if evictions != 0 || templatePatches != 0 {
+				t.Errorf("evictions=%d templatePatches=%d, want 0/0 (2+3=5 CPU > 4 CPU node)", evictions, templatePatches)
+			}
+			if res.FallbackSkippedNodeBound != 1 {
+				t.Errorf("FallbackSkippedNodeBound = %d, want 1", res.FallbackSkippedNodeBound)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // resolveResizeMode tests
 // ---------------------------------------------------------------------------

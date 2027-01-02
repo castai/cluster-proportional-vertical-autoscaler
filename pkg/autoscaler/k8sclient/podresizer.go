@@ -1407,13 +1407,14 @@ func (c *resizeCycle) checkDaemonSetFleetFit(ctx context.Context) string {
 // pod that will be created for pod: it starts from the current workload
 // template (merged with cpvpa's desired resources) so new sidecars, updated
 // unmanaged containers, init containers, and pod-level requests are accounted
-// for, while conservatively preserving any admission-injected containers or
-// runtime overhead present only on the live pod.
+// for, while conservatively preserving any admission-injected containers,
+// admission-defaulted requests (e.g. namespace LimitRange), or runtime overhead
+// present only on the live pod.
 func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1.ResourceRequirements) v1.ResourceList {
 	if tmpl == nil {
 		spec := pod.Spec
-		spec.InitContainers = defaultContainerRequestsFromLimits(pod.Spec.InitContainers)
-		return podRequests(&spec, defaultContainerRequestsFromLimits(mergedContainers(pod, desired)))
+		spec.InitContainers = fillDefaultContainerRequests(pod.Spec.InitContainers, nil)
+		return podRequests(&spec, fillDefaultContainerRequests(mergedContainers(pod, desired), nil))
 	}
 	spec := *tmpl
 	ctrs := mergedContainerSlice(tmpl.Containers, desired)
@@ -1421,7 +1422,9 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 	for i := range ctrs {
 		tmplNames[ctrs[i].Name] = true
 	}
+	liveAppReqs := make(map[string]v1.ResourceList, len(pod.Spec.Containers))
 	for i := range pod.Spec.Containers {
+		liveAppReqs[pod.Spec.Containers[i].Name] = pod.Spec.Containers[i].Resources.Requests
 		if !tmplNames[pod.Spec.Containers[i].Name] {
 			ctrs = append(ctrs, pod.Spec.Containers[i])
 		}
@@ -1436,8 +1439,10 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 	// they count alongside subsequent ordinary init containers, matching
 	// webhooks that inject sidecars ahead of setup init containers.
 	var injectedSidecars, otherInjected []v1.Container
+	liveInitReqs := make(map[string]v1.ResourceList, len(pod.Spec.InitContainers))
 	for i := range pod.Spec.InitContainers {
 		ctr := pod.Spec.InitContainers[i]
+		liveInitReqs[ctr.Name] = ctr.Resources.Requests
 		if initNames[ctr.Name] {
 			continue
 		}
@@ -1451,36 +1456,48 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 	inits = append(inits, injectedSidecars...)
 	inits = append(inits, tmpl.InitContainers...)
 	inits = append(inits, otherInjected...)
-	spec.InitContainers = defaultContainerRequestsFromLimits(inits)
-	ctrs = defaultContainerRequestsFromLimits(ctrs)
+	spec.InitContainers = fillDefaultContainerRequests(inits, liveInitReqs)
+	ctrs = fillDefaultContainerRequests(ctrs, liveAppReqs)
 	if len(spec.Overhead) == 0 && len(pod.Spec.Overhead) > 0 {
 		spec.Overhead = pod.Spec.Overhead
 	}
 	return podRequests(&spec, ctrs)
 }
 
-// defaultContainerRequestsFromLimits mirrors Kubernetes Pod creation defaulting
-// (pkg/apis/core/v1/defaults.go): when a container specifies a cpu or memory
-// limit without an explicit request for that resource, Kubernetes defaults the
-// request to the limit on the created Pod.
-func defaultContainerRequestsFromLimits(containers []v1.Container) []v1.Container {
+// fillDefaultContainerRequests normalizes replacement container cpu/memory
+// requests with the following precedence:
+//  1. Explicit template / desired request.
+//  2. Container limit (mirroring Kubernetes Pod creation defaulting in
+//     pkg/apis/core/v1/defaults.go).
+//  3. Matching live pod container request (conservatively preserving requests
+//     defaulted on admission, e.g. by a namespace LimitRange, when the template
+//     leaves a dimension unspecified).
+func fillDefaultContainerRequests(containers []v1.Container, liveRequests map[string]v1.ResourceList) []v1.Container {
 	out := make([]v1.Container, len(containers))
 	for i := range containers {
 		c := containers[i]
-		if len(c.Resources.Limits) > 0 {
+		liveReqs := liveRequests[c.Name]
+		if len(c.Resources.Limits) > 0 || len(liveReqs) > 0 {
 			var reqs v1.ResourceList
 			for _, name := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
 				if _, exists := c.Resources.Requests[name]; exists {
 					continue
 				}
+				var fallback resource.Quantity
+				var ok bool
 				if limit, exists := c.Resources.Limits[name]; exists {
+					fallback, ok = limit, true
+				} else if liveQ, exists := liveReqs[name]; exists {
+					fallback, ok = liveQ, true
+				}
+				if ok {
 					if reqs == nil {
 						reqs = make(v1.ResourceList, len(c.Resources.Requests)+2)
 						for k, v := range c.Resources.Requests {
 							reqs[k] = v.DeepCopy()
 						}
 					}
-					reqs[name] = limit.DeepCopy()
+					reqs[name] = fallback.DeepCopy()
 				}
 			}
 			if reqs != nil {
