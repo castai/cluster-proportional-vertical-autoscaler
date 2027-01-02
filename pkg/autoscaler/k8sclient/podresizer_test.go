@@ -5941,6 +5941,167 @@ func TestReplacementPodRequests_AdmissionDefaultedLiveRequests(t *testing.T) {
 	}
 }
 
+// TestReplacementPodRequests_PodLevelLimitDefaulting verifies that
+// replacementPodRequests mirrors Kubernetes pod-level request defaulting:
+// a pod-level cpu/memory limit defaults the pod-level request when neither a
+// pod-level request nor any container request specifies that resource, while
+// explicit container or pod-level requests take precedence. Covers both
+// OnDelete and RollingUpdate DaemonSet fallback paths.
+func TestReplacementPodRequests_PodLevelLimitDefaulting(t *testing.T) {
+	t.Run("pod_level_memory_limit_defaults_when_no_memory_requests", func(t *testing.T) {
+		pod := &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "agent", Resources: cpuReq("100m")}}}}
+		tmpl := &v1.PodSpec{
+			Resources:  &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("9Gi")}},
+			Containers: []v1.Container{{Name: "agent", Resources: cpuReq("2")}},
+		}
+		got := replacementPodRequests(pod, tmpl, map[string]v1.ResourceRequirements{"agent": cpuReq("2")})
+		if mem := got[v1.ResourceMemory]; mem.Cmp(resource.MustParse("9Gi")) != 0 {
+			t.Errorf("replacement memory = %s, want 9Gi", mem.String())
+		}
+		if cpu := got[v1.ResourceCPU]; cpu.Cmp(resource.MustParse("2")) != 0 {
+			t.Errorf("replacement cpu = %s, want 2", cpu.String())
+		}
+	})
+
+	t.Run("pod_level_cpu_limit_defaults_when_no_cpu_requests", func(t *testing.T) {
+		memReq := v1.ResourceRequirements{Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("256Mi")}}
+		pod := &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "agent", Resources: memReq}}}}
+		tmpl := &v1.PodSpec{
+			Resources:  &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceCPU: resource.MustParse("5")}},
+			Containers: []v1.Container{{Name: "agent", Resources: memReq}},
+		}
+		got := replacementPodRequests(pod, tmpl, map[string]v1.ResourceRequirements{"agent": memReq})
+		if cpu := got[v1.ResourceCPU]; cpu.Cmp(resource.MustParse("5")) != 0 {
+			t.Errorf("replacement cpu = %s, want 5", cpu.String())
+		}
+	})
+
+	t.Run("explicit_container_request_prevents_pod_level_limit_defaulting", func(t *testing.T) {
+		ctrReq := reqs(t, "2", "1Gi")
+		pod := &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "agent", Resources: ctrReq}}}}
+		tmpl := &v1.PodSpec{
+			Resources:  &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("9Gi")}},
+			Containers: []v1.Container{{Name: "agent", Resources: ctrReq}},
+		}
+		got := replacementPodRequests(pod, tmpl, map[string]v1.ResourceRequirements{"agent": ctrReq})
+		if mem := got[v1.ResourceMemory]; mem.Cmp(resource.MustParse("1Gi")) != 0 {
+			t.Errorf("replacement memory = %s, want 1Gi (explicit container request beats pod limit)", mem.String())
+		}
+	})
+
+	t.Run("explicit_pod_level_request_takes_precedence_over_pod_level_limit", func(t *testing.T) {
+		pod := &v1.Pod{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "agent", Resources: cpuReq("100m")}}}}
+		tmpl := &v1.PodSpec{
+			Resources: &v1.ResourceRequirements{
+				Requests: v1.ResourceList{v1.ResourceMemory: resource.MustParse("2Gi")},
+				Limits:   v1.ResourceList{v1.ResourceMemory: resource.MustParse("9Gi")},
+			},
+			Containers: []v1.Container{{Name: "agent", Resources: cpuReq("2")}},
+		}
+		got := replacementPodRequests(pod, tmpl, map[string]v1.ResourceRequirements{"agent": cpuReq("2")})
+		if mem := got[v1.ResourceMemory]; mem.Cmp(resource.MustParse("2Gi")) != 0 {
+			t.Errorf("replacement memory = %s, want 2Gi (explicit pod request beats pod limit)", mem.String())
+		}
+	})
+
+	for _, tc := range []struct {
+		name         string
+		selfHeals    bool
+		ctrMemReq    string // empty -> no container memory request -> defaults from 9Gi pod limit -> does not fit 8Gi node
+		wantSkipped  int
+		wantDisrupts int
+	}{
+		{"OnDelete_blocks_when_pod_limit_exceeds_node", false, "", 1, 0},
+		{"RollingUpdate_blocks_when_pod_limit_exceeds_node", true, "", 1, 0},
+		{"OnDelete_allows_when_container_request_below_pod_limit_fits", false, "1Gi", 0, 1},
+		{"RollingUpdate_allows_when_container_request_below_pod_limit_fits", true, "1Gi", 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desiredRes := cpuReq("2")
+			if tc.ctrMemReq != "" {
+				desiredRes = reqs(t, "2", tc.ctrMemReq)
+			}
+			desired := map[string]v1.ResourceRequirements{"agent": desiredRes}
+
+			pod := makePod("ds-a", v1.PodRunning, nil, cpuReq("100m"))
+			pod.Spec.NodeName = "node-1"
+			pod.Spec.Containers = []v1.Container{{Name: "agent", Resources: cpuReq("100m")}}
+			pod.Status.ContainerStatuses = []v1.ContainerStatus{{
+				Name:      "agent",
+				State:     v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+				Resources: nil, // unsupported node -> rejected -> fallback
+			}}
+			tmplCtrRes := cpuReq("2")
+			if tc.ctrMemReq != "" {
+				tmplCtrRes = reqs(t, "2", tc.ctrMemReq)
+			}
+			tmpl := &v1.PodSpec{
+				Resources:  &v1.ResourceRequirements{Limits: v1.ResourceList{v1.ResourceMemory: resource.MustParse("9Gi")}},
+				Containers: []v1.Container{{Name: "agent", Resources: tmplCtrRes}},
+			}
+
+			disrupts := 0
+			node := v1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+				Status:     v1.NodeStatus{Allocatable: v1.ResourceList{v1.ResourceCPU: resource.MustParse("4"), v1.ResourceMemory: resource.MustParse("8Gi")}},
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case req.Method == "GET" && req.URL.Path == "/api/v1/namespaces/test/pods":
+					w.Write(podListResponse([]v1.Pod{pod}))
+				case req.Method == "GET" && req.URL.Path == "/api/v1/nodes/node-1":
+					b, _ := json.Marshal(&node)
+					w.Write(b)
+				case req.Method == "GET" && req.URL.Path == "/api/v1/nodes":
+					b, _ := json.Marshal(&v1.NodeList{Items: []v1.Node{node}})
+					w.Write(b)
+				case req.Method == "GET" && req.URL.Path == "/api/v1/pods":
+					w.Write(podListResponse([]v1.Pod{pod}))
+				case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/eviction"):
+					disrupts++
+					w.WriteHeader(http.StatusCreated)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			rig := newResizeRig(t, server)
+			rig.pastGrace("ds-a")
+			fake := &fakeResizeTarget{
+				selector:        rig.selector,
+				namespace:       "test",
+				clientset:       rig.client,
+				nodeBound:       true,
+				selfHeals:       func(context.Context) bool { return tc.selfHeals },
+				templatePodSpec: tmpl,
+				patcher: func(map[string]v1.ResourceRequirements) error {
+					if tc.selfHeals {
+						disrupts++
+					}
+					return nil
+				},
+			}
+			r := &podResizer{
+				resizeMode:     ResizeModeInPlaceOrRecreate,
+				fallbackConfig: ResizeFallbackConfig{GracePeriod: 5 * time.Minute, MaxPodsPerCycle: 1, DisruptionMethod: FallbackDisruptionEviction},
+				clock:          clock.RealClock{},
+				clientset:      rig.client,
+				tracker:        rig.tracker,
+			}
+			res, err := r.resizeRunningPods(context.Background(), fake, desired)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.FallbackSkippedNodeBound != tc.wantSkipped || disrupts != tc.wantDisrupts {
+				t.Errorf("FallbackSkippedNodeBound=%d disrupts=%d, want %d/%d",
+					res.FallbackSkippedNodeBound, disrupts, tc.wantSkipped, tc.wantDisrupts)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // resolveResizeMode tests
 // ---------------------------------------------------------------------------

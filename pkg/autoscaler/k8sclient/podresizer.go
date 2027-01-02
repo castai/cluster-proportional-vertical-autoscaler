@@ -1414,7 +1414,9 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 	if tmpl == nil {
 		spec := pod.Spec
 		spec.InitContainers = fillDefaultContainerRequests(pod.Spec.InitContainers, nil)
-		return podRequests(&spec, fillDefaultContainerRequests(mergedContainers(pod, desired), nil))
+		ctrs := fillDefaultContainerRequests(mergedContainers(pod, desired), nil)
+		defaultPodLevelRequests(&spec, ctrs)
+		return podRequests(&spec, ctrs)
 	}
 	spec := *tmpl
 	ctrs := mergedContainerSlice(tmpl.Containers, desired)
@@ -1458,10 +1460,57 @@ func replacementPodRequests(pod *v1.Pod, tmpl *v1.PodSpec, desired map[string]v1
 	inits = append(inits, otherInjected...)
 	spec.InitContainers = fillDefaultContainerRequests(inits, liveInitReqs)
 	ctrs = fillDefaultContainerRequests(ctrs, liveAppReqs)
+	defaultPodLevelRequests(&spec, ctrs)
 	if len(spec.Overhead) == 0 && len(pod.Spec.Overhead) > 0 {
 		spec.Overhead = pod.Spec.Overhead
 	}
 	return podRequests(&spec, ctrs)
+}
+
+// defaultPodLevelRequests mirrors Kubernetes Pod creation defaulting for
+// pod-level resources (pkg/apis/core/v1/defaults.go): when spec.Resources sets
+// a cpu or memory limit without an explicit pod-level request and no regular
+// or init container specifies a request for that resource, Kubernetes defaults
+// the pod-level request to that pod-level limit.
+func defaultPodLevelRequests(spec *v1.PodSpec, containers []v1.Container) {
+	if spec.Resources == nil || len(spec.Resources.Limits) == 0 {
+		return
+	}
+	hasContainerReq := func(name v1.ResourceName) bool {
+		for i := range containers {
+			if _, ok := containers[i].Resources.Requests[name]; ok {
+				return true
+			}
+		}
+		for i := range spec.InitContainers {
+			if _, ok := spec.InitContainers[i].Resources.Requests[name]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	var reqs v1.ResourceList
+	for _, name := range []v1.ResourceName{v1.ResourceCPU, v1.ResourceMemory} {
+		if _, exists := spec.Resources.Requests[name]; exists {
+			continue
+		}
+		limit, exists := spec.Resources.Limits[name]
+		if !exists || hasContainerReq(name) {
+			continue
+		}
+		if reqs == nil {
+			reqs = make(v1.ResourceList, len(spec.Resources.Requests)+2)
+			for k, v := range spec.Resources.Requests {
+				reqs[k] = v.DeepCopy()
+			}
+		}
+		reqs[name] = limit.DeepCopy()
+	}
+	if reqs != nil {
+		resCopy := *spec.Resources
+		resCopy.Requests = reqs
+		spec.Resources = &resCopy
+	}
 }
 
 // fillDefaultContainerRequests normalizes replacement container cpu/memory
